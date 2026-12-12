@@ -40,9 +40,10 @@ makes One UI's colour palette follow each picture.
   `WallpaperManager.OnColorsChangedListener` (`WallpaperColors`), pre-decode a
   <=1080 px preview bitmap for the overlay, and mark the palette as pending.
 - Trigger modes (`Prefs.triggerMode`):
-  - `TRIGGER_HOME_AUTO` (default): 500 ms after `ACTION_USER_PRESENT` if unlocked
-    straight onto the home screen, or after 2.5 s untouched on the home screen
-    (`TYPE_WINDOW_CONTENT_CHANGED` ignored; taps cancel and back off for 4 s).
+  - `TRIGGER_HOME_AUTO` (default): never right at unlock. Once unlocked, the
+    home screen is polled every 500 ms; the flow runs only after it has been in
+    front without a break, and with no launcher tap/scroll/window change, for 3 s
+    (`TYPE_WINDOW_CONTENT_CHANGED` ignored). Leaving it restarts the count.
   - `TRIGGER_UNLOCK_ONLY`: only at unlock onto the home screen.
   - `TRIGGER_NOTIFICATION`: posts a silent low-importance notification
     (`PaletteService.NOTIF_ID`) launching `ApplyPaletteActivity`.

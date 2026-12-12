@@ -79,8 +79,10 @@ class PaletteService : AccessibilityService() {
     /** Unlock / home-screen trigger state for the current unlocked session. */
     private var attemptedThisUnlock = false
     private var userTouchedHome = false
-    private var unlockPending = false
-    private var lastHomeClickMs = -HOME_CLICK_COOLDOWN_MS
+    /** When the unlocked home screen was first seen in front without a break (0: it isn't). */
+    private var homeSinceMs = 0L
+    /** Last unlock, tap, scroll or screen change on the home screen. */
+    private var lastHomeActivityMs = 0L
 
     /** The home screen app; the colour update only starts when it sits in front. */
     private val launcher by lazy {
@@ -118,7 +120,6 @@ class PaletteService : AccessibilityService() {
                 Intent.ACTION_SCREEN_OFF -> {
                     main.removeCallbacks(unlockCheck)
                     main.removeCallbacks(idleHome)
-                    unlockPending = false
                     if (running) {
                         Log.w(TAG, "Screen off during the flow: aborting")
                         finish(runId, Outcome.SCREEN_OFF)
@@ -144,13 +145,16 @@ class PaletteService : AccessibilityService() {
                     cancelWallpaperAlarm()
                     attemptedThisUnlock = false
                     userTouchedHome = false
-                    unlockPending = false
                     main.removeCallbacks(unlockCheck)
                     main.removeCallbacks(idleHome)
+                    homeSinceMs = 0L
+                    lastHomeActivityMs = SystemClock.elapsedRealtime()
                     if (Prefs.triggerMode(c) == Prefs.TRIGGER_NOTIFICATION) {
                         if (Prefs.palettePending(c)) showPendingNotification()
+                    } else if (Prefs.triggerMode(c) == Prefs.TRIGGER_HOME_AUTO) {
+                        // Never right at unlock: wait for the home screen to sit idle.
+                        armIdleHome()
                     } else if (autoRunAllowed()) {
-                        unlockPending = true
                         main.postDelayed(unlockCheck, UNLOCK_CHECK_MS)
                     }
                 }
@@ -383,10 +387,11 @@ class PaletteService : AccessibilityService() {
                         ChameleonTileService.requestUpdate(this)
                         if (Prefs.triggerMode(this) == Prefs.TRIGGER_NOTIFICATION) {
                             showPendingNotification()
+                        } else if (Prefs.triggerMode(this) == Prefs.TRIGGER_HOME_AUTO) {
+                            armIdleHome()
                         } else if (isScreenOn() && !isLocked() && !attemptedThisUnlock &&
                             !userTouchedHome && autoRunAllowed()
                         ) {
-                            unlockPending = true
                             main.removeCallbacks(unlockCheck)
                             main.postDelayed(unlockCheck, UNLOCK_CHECK_MS)
                         }
@@ -449,7 +454,6 @@ class PaletteService : AccessibilityService() {
         isScreenOn() && !isLocked() && rootInActiveWindow?.packageName?.toString() == launcher
 
     private fun checkUnlockTrigger() {
-        unlockPending = false
         if (autoRunAllowed() && !attemptedThisUnlock && !userTouchedHome && isHomeReady()) {
             attemptedThisUnlock = true
             Log.i(TAG, "Unlocked on home screen: updating the colours")
@@ -457,21 +461,36 @@ class PaletteService : AccessibilityService() {
         }
     }
 
+    private fun homeWatchAllowed() =
+        Prefs.triggerMode(this) == Prefs.TRIGGER_HOME_AUTO && autoRunAllowed() &&
+            !attemptedThisUnlock && isScreenOn()
+
+    /**
+     * Starts (or keeps) watching the home screen. The colour update only runs once
+     * the unlocked home screen has been in front, without a break, and untouched
+     * for [HOME_IDLE_MS]; leaving it for an app, the shade or the lock screen
+     * starts the count over.
+     */
     private fun armIdleHome() {
         main.removeCallbacks(idleHome)
-        if (Prefs.triggerMode(this) == Prefs.TRIGGER_HOME_AUTO &&
-            autoRunAllowed() && !attemptedThisUnlock && !userTouchedHome
-        ) {
-            main.postDelayed(idleHome, HOME_IDLE_MS)
-        }
+        if (homeWatchAllowed()) main.postDelayed(idleHome, HOME_POLL_MS)
     }
 
     private fun runIfHomeIdle() {
-        if (Prefs.triggerMode(this) != Prefs.TRIGGER_HOME_AUTO) return
-        if (!autoRunAllowed() || attemptedThisUnlock || userTouchedHome || !isHomeReady()) return
-        attemptedThisUnlock = true
-        Log.i(TAG, "Home screen idle: updating the colours")
-        refreshPalette(fromHome = true)
+        if (!homeWatchAllowed()) return
+        val now = SystemClock.elapsedRealtime()
+        if (!isHomeReady()) {
+            homeSinceMs = 0L
+        } else {
+            if (homeSinceMs == 0L) homeSinceMs = now
+            if (now - homeSinceMs >= HOME_IDLE_MS && now - lastHomeActivityMs >= HOME_IDLE_MS) {
+                attemptedThisUnlock = true
+                Log.i(TAG, "Home screen idle for ${now - maxOf(homeSinceMs, lastHomeActivityMs)} ms: updating the colours")
+                refreshPalette(fromHome = true)
+                return
+            }
+        }
+        main.postDelayed(idleHome, HOME_POLL_MS)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -500,30 +519,18 @@ class PaletteService : AccessibilityService() {
         if (mode == Prefs.TRIGGER_NOTIFICATION) return
 
         // Deliberately ignore TYPE_WINDOW_CONTENT_CHANGED so clocks/widgets/badges
-        // never continuously reset the idle countdown or re-arm after a tap.
+        // never keep resetting the idle countdown.
         when (e.eventType) {
-            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
-                if (mode == Prefs.TRIGGER_HOME_AUTO && !attemptedThisUnlock && !unlockPending) {
-                    if (SystemClock.elapsedRealtime() - lastHomeClickMs > HOME_CLICK_COOLDOWN_MS) {
-                        userTouchedHome = false
-                    }
-                    if (!userTouchedHome) armIdleHome()
-                }
-            }
-
-            AccessibilityEvent.TYPE_VIEW_CLICKED -> {
-                userTouchedHome = true
-                lastHomeClickMs = SystemClock.elapsedRealtime()
-                unlockPending = false
-                main.removeCallbacks(unlockCheck)
-                main.removeCallbacks(idleHome)
-            }
-
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+            AccessibilityEvent.TYPE_VIEW_CLICKED,
             AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
-                unlockPending = false
-                main.removeCallbacks(unlockCheck)
-                if (mode == Prefs.TRIGGER_HOME_AUTO && !userTouchedHome && !attemptedThisUnlock) {
+                // A tap, scroll or screen change (drawer, folder, recents) restarts the count.
+                lastHomeActivityMs = SystemClock.elapsedRealtime()
+                if (mode == Prefs.TRIGGER_HOME_AUTO) {
                     armIdleHome()
+                } else if (e.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                    if (e.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) userTouchedHome = true
+                    main.removeCallbacks(unlockCheck)
                 }
             }
         }
@@ -1147,8 +1154,9 @@ class PaletteService : AccessibilityService() {
     companion object {
         const val POLL_MS = 50L
         const val UNLOCK_CHECK_MS = 500L
-        const val HOME_IDLE_MS = 2_500L
-        const val HOME_CLICK_COOLDOWN_MS = 4_000L
+        /** How long the home screen must stay in front, untouched, before the colours update. */
+        const val HOME_IDLE_MS = 3_000L
+        const val HOME_POLL_MS = 500L
         const val COLORS_WAIT_MAX_MS = 5_000L
         const val OFF_APPLY_MAX_MS = 5_000L
         const val OFF_SETTLE_MS = 250L

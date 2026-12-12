@@ -434,7 +434,7 @@ class MainActivity : Activity() {
     private fun triggerLabel(mode: Int) = when (mode) {
         Prefs.TRIGGER_UNLOCK_ONLY -> "Unlock on home only"
         Prefs.TRIGGER_NOTIFICATION -> "Silent notification"
-        else -> "Home screen (unlock or idle)"
+        else -> "Home screen, after 3 s idle"
     }
 
     private fun sourceLabel(): String = Prefs.albumFilter(this) ?: "All Gallery favourites"
@@ -448,7 +448,7 @@ class MainActivity : Activity() {
 
     private fun showTriggerPicker() {
         val labels = arrayOf(
-            "Home screen (unlock or idle)",
+            "Home screen, after 3 s idle",
             "Unlock on home only",
             "Silent notification"
         )
