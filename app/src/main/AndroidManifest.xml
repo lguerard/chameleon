@@ -5,6 +5,7 @@
     <uses-permission android:name="android.permission.SET_WALLPAPER" />
     <!-- Keeps the CPU awake while the wallpaper is set after the screen turns off -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Samsung's Wallpaper and style screen requires this to be opened.
          It cannot be granted in the UI, only once with:
          adb shell pm grant fr.guerard.palettewall android.permission.WRITE_SECURE_SETTINGS -->
@@ -41,6 +42,18 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name=".ApplyPaletteActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:launchMode="singleInstance"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <receiver
+            android:name=".WallpaperAlarmReceiver"
+            android:exported="false" />
 
         <service
             android:name=".PaletteService"
