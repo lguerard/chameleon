@@ -20,22 +20,31 @@ ID, so it works whatever the phone's language.
 ## Set up
 
 1. Open **Chameleon** and tap *Allow photo access* — choose **Allow all**,
-   otherwise favourites in other folders (WhatsApp etc.) are invisible.
+   otherwise photos in other folders (WhatsApp etc.) are invisible.
 2. Tap *Turn on the accessibility service* and enable **Chameleon**.
    One UI may first ask you to allow restricted settings for sideloaded apps:
    Settings → Apps → Chameleon → ⋮ → *Allow restricted settings*.
 3. Samsung only lets apps holding `WRITE_SECURE_SETTINGS` open Wallpaper and
    style. Grant it once from a computer (it survives updates and reboots):
    `adb shell pm grant fr.guerard.palettewall android.permission.WRITE_SECURE_SETTINGS`
-4. Switch off any other wallpaper changer, and make sure the current wallpaper is
+4. Tap *Allow unrestricted battery* so Samsung's background limits don't stop
+   the scheduled screen-off rotation or accessibility service.
+5. Switch off any other wallpaper changer, and make sure the current wallpaper is
    a normal image, not a live wallpaper.
-5. Tap *Change wallpaper now* to test the whole flow.
+6. Tap *Change wallpaper now* to test the whole flow.
 
 After that it runs by itself, at most once per interval (default 120 min): the
-picture changes when the screen turns off, and the colours are refreshed the
-next time the home screen sits untouched for 3 s, behind a cover showing the
-new wallpaper (tap it to cancel). It never starts while an app is open. Favourites are
-shuffled, and each is shown once before any repeats.
+picture changes while the screen is off (when the screen turns off or via a
+scheduled background alarm during long sleep, paused in power-saving mode), and
+the colours refresh according to your chosen mode—automatically on the home
+screen, only at unlock onto home, or via a silent 1-tap notification—behind a
+cover showing the new wallpaper (tap it to cancel).
+
+You can also add the **Chameleon** Quick Settings tile to apply pending colours
+or rotate to a new wallpaper in one tap, pick a specific Gallery album instead of
+favourites, filter to portrait photos only, choose suggested palette 1–4, go
+back to the previous wallpaper, or exclude photos locally without editing your
+Gallery. Photos are shuffled with no repeats within each round.
 
 ## Debugging
 
@@ -43,5 +52,7 @@ shuffled, and each is shown once before any repeats.
 adb logcat -s Chameleon
 ```
 
-If the palette screen layout changes after a One UI update, dump it again with
-`adb shell uiautomator dump` and update the IDs in `PaletteService.kt`.
+Or tap *Copy debug log* in the app (includes a state summary and recent log
+lines; failed runs also dump the active `dressroom` view IDs). If the palette
+screen layout changes after a One UI update, check the logged IDs or dump the
+screen with `adb shell uiautomator dump` and update `PaletteService.kt`.

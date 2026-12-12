@@ -30,20 +30,47 @@ makes One UI's colour palette follow each picture.
 
 ## Current behaviour
 
-- Screen off (once per interval, default 120 min): set the next favourite from
-  a shuffled no-repeat queue, centre-cropped and scaled to the full physical
-  screen size (One UI ignored crop hints), and mark the palette as pending.
-- Home screen idle (launcher in front, unlocked, no launcher event for 3 s;
-  never at unlock or inside an app): if pending, run the palette flow behind an
-  accessibility overlay showing the new wallpaper. One UI ignores outside writes
-  to both `theme_customization_overlay_packages` and Samsung's
-  `wallpapertheme_color` (tested 2026-11-02), so there is no background route; each step polls the screen instead of fixed delays;
-  after each Apply, waits for One UI to really apply it (a theme setting written or a
-  configuration change) instead of trusting the greyed-out button, since turning
-  the palette back on too soon after "off" is lost and leaves the default colours;
-  20 s timeout (tap to cancel); then back out of Wallpaper and style (home only as a fallback) and remove the overlay.
-- Options in the app: auto on/off, lock screen too, icons too, hide flash,
-  interval; buttons "Change wallpaper now" and "Only re-apply the palette".
+- Screen off (once per interval, default 120 min, triggered both on
+  `ACTION_SCREEN_OFF` and via `AlarmManager.setAndAllowWhileIdle` during long
+  sleep; paused in power-save mode): acquire `PARTIAL_WAKE_LOCK` before spawning
+  the worker thread, set the next candidate photo (`IS_FAVORITE = 1` or chosen
+  `BUCKET_DISPLAY_NAME` album, optional portrait-only filter with fallback,
+  local exclusion list, 20-item history, shuffled no-repeat queue, centre-cropped
+  and scaled to full physical screen size), wait up to 5 s for
+  `WallpaperManager.OnColorsChangedListener` (`WallpaperColors`), pre-decode a
+  <=1080 px preview bitmap for the overlay, and mark the palette as pending.
+- Trigger modes (`Prefs.triggerMode`):
+  - `TRIGGER_HOME_AUTO` (default): 500 ms after `ACTION_USER_PRESENT` if unlocked
+    straight onto the home screen, or after 2.5 s untouched on the home screen
+    (`TYPE_WINDOW_CONTENT_CHANGED` ignored; taps cancel and back off for 4 s).
+  - `TRIGGER_UNLOCK_ONLY`: only at unlock onto the home screen.
+  - `TRIGGER_NOTIFICATION`: posts a silent low-importance notification
+    (`PaletteService.NOTIF_ID`) launching `ApplyPaletteActivity`.
+  Auto-triggers also pause during power-save mode and active/ringing calls.
+- Quick Settings tile (`ChameleonTileService`): shows pending/next-change state
+  and launches `ApplyPaletteActivity` (`ACTION_APPLY_PALETTE` if pending, else
+  `ACTION_NEXT_WALLPAPER`).
+- Linear 50 ms polling palette flow behind the accessibility overlay (One UI
+  ignores outside writes to `theme_customization_overlay_packages` and
+  `wallpapertheme_color`, tested 2026-11-02): self-learns an exported direct
+  Dressroom palette activity when seen (with automatic fallback to
+  `MAIN_ACTIVITY`); skips OFF Apply if the palette switch is already off;
+  otherwise toggles OFF → Apply and waits for `onConfigurationChanged` (or
+  settled `wallpapertheme_state = 0` + theme write); turns ON (with one
+  automatic ON retry if ON fails after OFF already committed), cycles the icons
+  toggle when enabled, picks suggested palette `Colour 1..4` with confirmed
+  click, and waits for `onConfigurationChanged` / `wallpapertheme_state = 1`.
+  28 s timeout; tap overlay to cancel; max 2 auto-retries; dumps `dressroom` view
+  IDs on failure/timeout; goes straight home from home-screen/tile launches (or
+  backs out when run from Chameleon).
+- Options and UI in `MainActivity`: Setup checklist (photo access,
+  accessibility service, `WRITE_SECURE_SETTINGS`, unrestricted battery,
+  notifications when needed); Behaviour pickers/switches (auto on/off, trigger
+  mode, photo source, portrait-only, suggested palette 1–4, lock screen too,
+  icons too, hide flash, debounced interval >= 1 min); Current card (rounded
+  preview, round progress `shown of total`, pending status, Previous / Exclude
+  photo / Restore excluded); Actions (`Change wallpaper now`, `Only re-apply
+  the palette`, `Copy debug log` with full state header).
 
 ## Build
 
