@@ -18,6 +18,7 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.database.ContentObserver
 import android.graphics.Bitmap
+import android.hardware.HardwareBuffer
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.media.AudioManager
@@ -29,14 +30,13 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
-import android.view.Gravity
+import android.view.Display
 import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.FrameLayout
 import android.widget.ImageView
-import android.widget.TextView
 import android.widget.Toast
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -71,6 +71,8 @@ class PaletteService : AccessibilityService() {
     private var leaveRunnable: Runnable? = null
     private var overlay: View? = null
     private var cachedPreview: Bitmap? = null
+    /** Backs the screenshot shown by the cover; released once the cover is gone. */
+    private var screenshotBuffer: HardwareBuffer? = null
     private val hideRunnable = Runnable { hideOverlay() }
 
     /** A wallpaper is being decoded, set, and awaited for WallpaperColors. */
@@ -559,12 +561,46 @@ class PaletteService : AccessibilityService() {
         cancelActiveTask()
 
         main.postDelayed(timeout, FLOW_TIMEOUT_MS)
-        if (Prefs.hideFlash(this)) showOverlay()
+        if (Prefs.hideFlash(this)) coverThenOpen(id) else openPalette(id)
+    }
 
+    /**
+     * Freezes what is on screen (normally the home screen) under a screenshot of
+     * itself, so Wallpaper and style opening and the taps underneath can't be seen.
+     * Falls back to the new wallpaper if no screenshot comes.
+     */
+    private fun coverThenOpen(id: Int) {
+        var done = false
+        fun go(shot: Bitmap?) {
+            if (done) return
+            done = true
+            if (!running || runId != id) return
+            showOverlay(shot)
+            openPalette(id)
+        }
+        main.postDelayed({ go(null) }, SCREENSHOT_MAX_MS)
+        runCatching {
+            takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : AccessibilityService.TakeScreenshotCallback {
+                override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
+                    val buffer = result.hardwareBuffer
+                    if (done) { buffer.close(); return }
+                    val bmp = runCatching { Bitmap.wrapHardwareBuffer(buffer, result.colorSpace) }.getOrNull()
+                    if (bmp == null) buffer.close() else screenshotBuffer = buffer
+                    go(bmp)
+                }
+
+                override fun onFailure(errorCode: Int) {
+                    Log.i(TAG, "Screenshot failed ($errorCode): covering with the wallpaper")
+                    go(null)
+                }
+            })
+        }.onFailure { go(null) }
+    }
+
+    private fun openPalette(id: Int) {
         val direct = Prefs.paletteActivityClass(this)
         if (direct != null) {
-            val directLaunch = Intent().setClassName(DRESSROOM, direct)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+            val directLaunch = Intent().setClassName(DRESSROOM, direct).addFlags(DRESSROOM_FLAGS)
             if (runCatching { startActivity(directLaunch) }.isSuccess) {
                 note("Opening Colour palette directly")
                 pollUntil(id, 1_200L, check = {
@@ -590,14 +626,17 @@ class PaletteService : AccessibilityService() {
 
     private fun launchMainAndContinue(id: Int) {
         // The "Wallpaper and style" screen Settings opens (it has no launcher entry).
-        val launch = Intent().setClassName(DRESSROOM, MAIN_ACTIVITY)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        val launch = Intent().setClassName(DRESSROOM, MAIN_ACTIVITY).addFlags(DRESSROOM_FLAGS)
         try {
             startActivity(launch)
         } catch (e: Exception) {
             Log.e(TAG, "Could not open Wallpaper and style", e)
+            val manual = !launchedFromHome
             finish(id, Outcome.FAILED)
-            Toast.makeText(this, "Cannot open Wallpaper and style (${e.javaClass.simpleName})", Toast.LENGTH_LONG).show()
+            // Automatic runs stay silent; the log has the details.
+            if (manual) {
+                Toast.makeText(this, "Cannot open Wallpaper and style (${e.javaClass.simpleName})", Toast.LENGTH_LONG).show()
+            }
             return
         }
         stepOpenPaletteScreen(id) { stepTurnOff(id) }
@@ -902,8 +941,15 @@ class PaletteService : AccessibilityService() {
                 cancelPendingNotification()
             }
             Outcome.CANCELLED_BY_USER -> {
-                Prefs.setPalettePending(this, false)
-                cancelPendingNotification()
+                // Usually a tap meant for the (frozen) home screen: try again at the
+                // next unlock, but give up after as many tries as for failures.
+                val tries = Prefs.paletteRetries(this) + 1
+                if (tries >= MAX_AUTO_RETRIES) {
+                    Prefs.setPalettePending(this, false)
+                    cancelPendingNotification()
+                } else {
+                    Prefs.setPaletteRetries(this, tries)
+                }
             }
             Outcome.SCREEN_OFF -> {
                 if (root() != null) performGlobalAction(GLOBAL_ACTION_HOME)
@@ -1050,8 +1096,11 @@ class PaletteService : AccessibilityService() {
 
     // --- overlay ------------------------------------------------------------
 
-    /** Covers the screen with the new wallpaper while the taps run underneath. */
-    private fun showOverlay() {
+    /**
+     * Covers the screen with [shot] (a screenshot of what was showing) or, failing
+     * that, the new wallpaper, while the taps run underneath.
+     */
+    private fun showOverlay(shot: Bitmap?) {
         main.removeCallbacks(hideRunnable) // a new run cancels a pending hide
         if (overlay != null) return
         val view = FrameLayout(this).apply {
@@ -1062,26 +1111,14 @@ class PaletteService : AccessibilityService() {
                 finish(runId, Outcome.CANCELLED_BY_USER)
             }
         }
-        val bmp = cachedPreview ?: Wallpapers.loadPreviewBitmap(this, 1080)?.also { cachedPreview = it }
+        val bmp = shot ?: cachedPreview ?: Wallpapers.loadPreviewBitmap(this, 1080)?.also { cachedPreview = it }
         if (bmp != null) {
             view.addView(ImageView(this).apply {
-                scaleType = ImageView.ScaleType.CENTER_CROP
+                // The screenshot is exactly the screen; the wallpaper needs cropping.
+                scaleType = if (shot != null) ImageView.ScaleType.FIT_XY else ImageView.ScaleType.CENTER_CROP
                 setImageBitmap(bmp)
             })
         }
-        view.addView(
-            TextView(this).apply {
-                text = "Matching colours…  tap to cancel"
-                setTextColor(Color.WHITE)
-                setShadowLayer(8f, 0f, 0f, Color.BLACK)
-                textSize = 15f
-            },
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            ).apply { bottomMargin = (64 * resources.displayMetrics.density).toInt() }
-        )
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -1093,6 +1130,9 @@ class PaletteService : AccessibilityService() {
         ).apply {
             layoutInDisplayCutoutMode =
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            // Cover the status and navigation bars too, so the screenshot lines up.
+            fitInsetsTypes = 0
+            windowAnimations = 0
         }
         runCatching {
             getSystemService(WindowManager::class.java).addView(view, lp)
@@ -1100,9 +1140,16 @@ class PaletteService : AccessibilityService() {
         }.onFailure { Log.w(TAG, "Overlay not shown", it) }
     }
 
+    /** Fades the cover out, so the new colours blend in rather than snap. */
     private fun hideOverlay() {
-        overlay?.let { v -> runCatching { getSystemService(WindowManager::class.java).removeView(v) } }
+        val v = overlay ?: return
         overlay = null
+        val buffer = screenshotBuffer
+        screenshotBuffer = null
+        v.animate().alpha(0f).setDuration(FADE_MS).withEndAction {
+            runCatching { getSystemService(WindowManager::class.java).removeView(v) }
+            buffer?.close()
+        }.start()
     }
 
     // --- node helpers -------------------------------------------------------
@@ -1153,6 +1200,11 @@ class PaletteService : AccessibilityService() {
 
     companion object {
         const val POLL_MS = 50L
+        /** Opens Wallpaper and style without an animation and keeps it out of Recents. */
+        const val DRESSROOM_FLAGS = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK or
+            Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS or Intent.FLAG_ACTIVITY_NO_ANIMATION
+        const val SCREENSHOT_MAX_MS = 400L
+        const val FADE_MS = 250L
         const val UNLOCK_CHECK_MS = 500L
         /** How long the home screen must stay in front, untouched, before the colours update. */
         const val HOME_IDLE_MS = 3_000L

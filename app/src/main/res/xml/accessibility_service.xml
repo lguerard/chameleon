@@ -1,12 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Listens to Samsung's "Wallpaper and style" app, to tap the colour palette
      controls after this app changes the wallpaper, and (added at runtime) to the
-     home screen app, only to notice when it sits idle. -->
+     home screen app, only to notice when it sits idle. The screenshot freezes the
+     screen under a cover while Wallpaper and style is driven underneath. -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeViewClicked|typeViewScrolled"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:accessibilityFlags="flagReportViewIds|flagIncludeNotImportantViews|flagRetrieveInteractiveWindows"
     android:canRetrieveWindowContent="true"
+    android:canTakeScreenshot="true"
     android:description="@string/service_description"
     android:notificationTimeout="100"
     android:packageNames="com.samsung.android.app.dressroom" />

@@ -61,7 +61,12 @@ makes One UI's colour palette follow each picture.
   automatic ON retry if ON fails after OFF already committed), cycles the icons
   toggle when enabled, picks suggested palette `Colour 1..4` with confirmed
   click, and waits for `onConfigurationChanged` / `wallpapertheme_state = 1`.
-  28 s timeout; tap overlay to cancel; max 2 auto-retries; dumps `dressroom` view
+  The cover is a screenshot of the screen it starts from
+  (`takeScreenshot`, `canTakeScreenshot`; the wallpaper preview if that fails),
+  with no text, faded out at the end; Wallpaper and style opens with no
+  animation and excluded from Recents; failures of automatic runs never toast.
+  28 s timeout; tap overlay to cancel (counts as a retry, colours stay pending
+  for the next unlock); max 2 auto-retries; dumps `dressroom` view
   IDs on failure/timeout; goes straight home from home-screen/tile launches (or
   backs out when run from Chameleon).
 - Options and UI in `MainActivity`: Setup checklist (photo access,
