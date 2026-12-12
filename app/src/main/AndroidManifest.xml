@@ -5,6 +5,7 @@
     <uses-permission android:name="android.permission.SET_WALLPAPER" />
     <!-- Keeps the CPU awake while the wallpaper is set after the screen turns off -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Samsung's Wallpaper and style screen requires this to be opened.
          It cannot be granted in the UI, only once with:

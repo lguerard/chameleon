@@ -2,6 +2,7 @@ package fr.guerard.palettewall
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
@@ -10,8 +11,12 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
@@ -49,8 +54,16 @@ class MainActivity : Activity() {
     private val ok = 0xFF43A047.toInt()
     private val bad = 0xFFE53935.toInt()
 
+    private val handler = Handler(Looper.getMainLooper())
     private lateinit var setup: LinearLayout
-    private lateinit var lastChange: TextView
+    private lateinit var currentSection: LinearLayout
+    private var lastChange: TextView? = null
+    private var triggerSummary: TextView? = null
+    private var sourceSummary: TextView? = null
+    private var paletteSummary: TextView? = null
+    private var intervalEdit: EditText? = null
+    private var suppressIntervalWatch = false
+    private val saveIntervalRunnable = Runnable { commitInterval(normalize = false) }
 
     private val mediaPermission =
         if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_IMAGES
@@ -96,9 +109,37 @@ class MainActivity : Activity() {
         val options = section(col, "Behaviour")
         options.addView(switchRow(
             "Change automatically",
-            "Picture at screen off, colours when the home screen is idle",
+            "Picture while screen is off, colours on the home screen",
             Prefs.enabled(this)
-        ) { Prefs.setEnabled(this, it) })
+        ) {
+            Prefs.setEnabled(this, it)
+            PaletteService.instance?.onSettingsChanged()
+        })
+
+        options.addView(pickerRow("When to update colours", triggerLabel(Prefs.triggerMode(this))) { sub ->
+            triggerSummary = sub
+            showTriggerPicker()
+        }.also { triggerSummary = it.second }.first)
+
+        options.addView(pickerRow("Photo source", sourceLabel()) { sub ->
+            sourceSummary = sub
+            showSourcePicker()
+        }.also { sourceSummary = it.second }.first)
+
+        options.addView(switchRow(
+            "Portrait photos only",
+            "Skip landscape photos and wide screenshots",
+            Prefs.portraitOnly(this)
+        ) {
+            Prefs.setPortraitOnly(this, it)
+            refresh()
+        })
+
+        options.addView(pickerRow("Suggested palette", paletteLabel(Prefs.paletteIndex(this))) { sub ->
+            paletteSummary = sub
+            showPalettePicker()
+        }.also { paletteSummary = it.second }.first)
+
         options.addView(switchRow(
             "Also set the lock screen", null, Prefs.lockToo(this)
         ) { Prefs.setLockToo(this, it) })
@@ -116,29 +157,31 @@ class MainActivity : Activity() {
             setText(Prefs.intervalMinutes(this@MainActivity).toString())
             setTextColor(fg)
             gravity = Gravity.CENTER
-            // Saved as you type; no separate button to forget.
+            // Debounced autosave while typing; invalid/empty values are restored on focus loss / pause.
             addTextChangedListener(object : TextWatcher {
                 override fun afterTextChanged(e: Editable?) {
-                    e?.toString()?.toIntOrNull()?.let { Prefs.setIntervalMinutes(this@MainActivity, it) }
+                    if (suppressIntervalWatch) return
+                    handler.removeCallbacks(saveIntervalRunnable)
+                    handler.postDelayed(saveIntervalRunnable, 600L)
                 }
                 override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
                 override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
             })
+            setOnFocusChangeListener { _, hasFocus ->
+                if (!hasFocus) commitInterval(normalize = true)
+            }
             layoutParams = LinearLayout.LayoutParams(px(80), ViewGroup.LayoutParams.WRAP_CONTENT)
         }
+        intervalEdit = interval
         val intervalRow = row().apply {
             addView(label("Minimum minutes between changes", null), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             addView(interval)
         }
         options.addView(intervalRow)
 
+        currentSection = section(col, "Current")
+
         val actions = section(col, "Actions")
-        lastChange = TextView(this).apply {
-            textSize = 14f
-            setTextColor(subtext)
-            setPadding(0, px(8), 0, px(8))
-        }
-        actions.addView(lastChange)
         actions.addView(bigButton("Change wallpaper now", true) {
             val s = PaletteService.instance
             if (s == null) toast("Turn on the accessibility service first") else s.runNow()
@@ -149,14 +192,27 @@ class MainActivity : Activity() {
         })
 
         actions.addView(bigButton("Copy debug log", false) {
+            val themeState = runCatching {
+                Settings.System.getInt(contentResolver, "wallpapertheme_state", -1)
+            }.getOrDefault(-1)
+            val batteryOk = getSystemService(PowerManager::class.java)
+                .isIgnoringBatteryOptimizations(packageName)
+            val header = "state: enabled=${Prefs.enabled(this)}, trigger=${Prefs.triggerMode(this)}, " +
+                "source=${Prefs.albumFilter(this) ?: "favourites"}, portraitOnly=${Prefs.portraitOnly(this)}, " +
+                "paletteIdx=${Prefs.paletteIndex(this)}, interval=${Prefs.intervalMinutes(this)}min, " +
+                "batteryOk=$batteryOk, directActivity=${Prefs.paletteActivityClass(this) ?: "none"}, " +
+                "excluded=${Prefs.excludedIds(this).size}, history=${Prefs.history(this).size}, " +
+                "pending=${Prefs.palettePending(this)}, retries=${Prefs.paletteRetries(this)}, " +
+                "themeState=$themeState, service=${PaletteService.instance != null}"
             // An app can read its own log lines without adb.
-            val log = runCatching {
+            val lines = runCatching {
                 Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-s", "Chameleon")).inputStream
-                    .bufferedReader().readText().lines().takeLast(120).joinToString("\n")
-            }.getOrDefault("")
+                    .bufferedReader().readText().lines().filter { it.isNotBlank() }.takeLast(150)
+            }.getOrDefault(emptyList())
+            val log = (listOf(header) + lines).joinToString("\n")
             getSystemService(ClipboardManager::class.java)
                 .setPrimaryClip(ClipData.newPlainText("Chameleon log", log))
-            toast(if (log.isBlank()) "Log is empty" else "Log copied: paste it somewhere")
+            toast("Log copied: paste it somewhere")
         })
 
         setContentView(ScrollView(this).apply {
@@ -176,24 +232,61 @@ class MainActivity : Activity() {
         refresh()
     }
 
+    override fun onPause() {
+        commitInterval(normalize = true)
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        super.onDestroy()
+    }
+
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, perms, results)
+        PaletteService.instance?.onSettingsChanged()
         refresh()
     }
 
-    /** Rebuilds the setup checklist; tapping a missing item does the fix. */
+    private fun commitInterval(normalize: Boolean) {
+        handler.removeCallbacks(saveIntervalRunnable)
+        val edit = intervalEdit ?: return
+        val parsed = edit.text?.toString()?.toIntOrNull()
+        if (parsed != null && parsed >= 1) {
+            if (Prefs.intervalMinutes(this) != parsed) {
+                Prefs.setIntervalMinutes(this, parsed)
+                PaletteService.instance?.onSettingsChanged()
+            }
+        } else if (normalize) {
+            suppressIntervalWatch = true
+            edit.setText(Prefs.intervalMinutes(this).toString())
+            edit.setSelection(edit.text.length)
+            suppressIntervalWatch = false
+        }
+        lastChange?.text = lastChangeText()
+    }
+
+    /** Rebuilds the setup checklist and current wallpaper card; tapping a missing item does the fix. */
     private fun refresh() {
-        lastChange.text = lastChangeText()
+        triggerSummary?.text = triggerLabel(Prefs.triggerMode(this))
+        sourceSummary?.text = sourceLabel()
+        paletteSummary?.text = paletteLabel(Prefs.paletteIndex(this))
+
         setup.removeAllViews()
         val hasPhotos = checkSelfPermission(mediaPermission) == PackageManager.PERMISSION_GRANTED
-        val favs = if (hasPhotos) runCatching { Wallpapers.favouriteIds(this).size }.getOrDefault(-1) else -1
-        val secure = checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED
+        val candidateCount = if (hasPhotos) runCatching { Wallpapers.candidateIds(this).size }.getOrDefault(-1) else -1
+        val album = Prefs.albumFilter(this)
+        val photoSubtitle = when {
+            !hasPhotos -> "Tap and choose \"Allow all\""
+            candidateCount < 0 -> "Photos unknown"
+            album == null -> "$candidateCount favourites found"
+            else -> "$candidateCount photos in $album"
+        }
 
         setup.addView(statusRow(
             hasPhotos,
             if (hasPhotos) "Photo access" else "Allow photo access",
-            if (hasPhotos) (if (favs >= 0) "$favs favourites found" else "Favourites unknown")
-            else "Tap and choose \"Allow all\""
+            photoSubtitle
         ) { if (!hasPhotos) requestPermissions(arrayOf(mediaPermission), 1) })
 
         val service = PaletteService.instance != null
@@ -203,6 +296,7 @@ class MainActivity : Activity() {
             if (service) null else "Tap, then enable Chameleon"
         ) { if (!service) startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) })
 
+        val secure = checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED
         setup.addView(statusRow(
             secure,
             if (secure) "Can open Wallpaper and style" else "Grant secure settings once",
@@ -214,17 +308,220 @@ class MainActivity : Activity() {
                 toast("Command copied")
             }
         })
+
+        val batteryOk = getSystemService(PowerManager::class.java)
+            .isIgnoringBatteryOptimizations(packageName)
+        setup.addView(statusRow(
+            batteryOk,
+            if (batteryOk) "Unrestricted battery" else "Allow unrestricted battery",
+            if (batteryOk) null else "Tap so Samsung won't stop Chameleon in background"
+        ) { if (!batteryOk) requestUnrestrictedBattery() })
+
+        if (Build.VERSION.SDK_INT >= 33 &&
+            Prefs.triggerMode(this) == Prefs.TRIGGER_NOTIFICATION &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            setup.addView(statusRow(
+                false,
+                "Allow notifications",
+                "Tap so pending colour updates can notify you"
+            ) { requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2) })
+        }
+
+        rebuildCurrentSection(hasPhotos)
     }
 
-    /** "Last change: 12 minutes ago · next in 108 min" (or "due at the next screen off"). */
+    private fun rebuildCurrentSection(hasPhotos: Boolean) {
+        currentSection.removeAllViews()
+        val preview = Wallpapers.loadPreviewBitmap(this, px(128))
+        val (shown, total) = if (hasPhotos) {
+            runCatching { Wallpapers.queueProgress(this) }.getOrDefault(0 to 0)
+        } else {
+            0 to 0
+        }
+
+        val infoCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            if (hasPhotos && total > 0) {
+                addView(TextView(context).apply {
+                    text = "$shown of $total in this round"
+                    textSize = 15f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(fg)
+                    setPadding(0, 0, 0, px(4))
+                })
+            }
+            val statusTv = TextView(context).apply {
+                text = lastChangeText()
+                textSize = 13.5f
+                setTextColor(subtext)
+            }
+            lastChange = statusTv
+            addView(statusTv)
+        }
+
+        currentSection.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, px(6), 0, px(8))
+            addView(ImageView(context).apply {
+                background = rounded(bg, 12)
+                clipToOutline = true
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                if (preview != null) setImageBitmap(preview)
+                layoutParams = LinearLayout.LayoutParams(px(64), px(96)).apply { marginEnd = px(14) }
+            })
+            addView(infoCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        })
+
+        val hasHistory = Prefs.history(this).isNotEmpty()
+        val hasCurrent = Prefs.lastId(this) >= 0L
+        currentSection.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, px(4), 0, px(4))
+            addView(
+                smallButton("Previous", hasHistory) {
+                    if (!hasHistory) {
+                        toast("No previous wallpaper")
+                    } else {
+                        val s = PaletteService.instance
+                        if (s == null) toast("Turn on the accessibility service first") else s.runPrevious()
+                    }
+                },
+                LinearLayout.LayoutParams(0, px(42), 1f).apply { marginEnd = px(6) }
+            )
+            addView(
+                smallButton("Exclude photo", hasCurrent) {
+                    if (!hasCurrent) {
+                        toast("No wallpaper set yet")
+                    } else {
+                        val s = PaletteService.instance
+                        if (s == null) toast("Turn on the accessibility service first") else s.runExcludeAndNext()
+                    }
+                },
+                LinearLayout.LayoutParams(0, px(42), 1f).apply { marginStart = px(6) }
+            )
+        })
+
+        val excludedCount = Prefs.excludedIds(this).size
+        if (excludedCount > 0) {
+            currentSection.addView(TextView(this).apply {
+                text = "$excludedCount excluded · tap to restore"
+                textSize = 13.5f
+                setTextColor(accent)
+                setPadding(0, px(8), 0, px(4))
+                setOnClickListener {
+                    Prefs.clearExcluded(this@MainActivity)
+                    refresh()
+                    toast("Excluded photos restored")
+                }
+            })
+        }
+    }
+
+    private fun requestUnrestrictedBattery() {
+        val direct = Intent(
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            Uri.parse("package:$packageName")
+        )
+        runCatching { startActivity(direct) }.onFailure {
+            runCatching { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+        }
+    }
+
+    // --- pickers ------------------------------------------------------------
+
+    private fun triggerLabel(mode: Int) = when (mode) {
+        Prefs.TRIGGER_UNLOCK_ONLY -> "Unlock on home only"
+        Prefs.TRIGGER_NOTIFICATION -> "Silent notification"
+        else -> "Home screen (unlock or idle)"
+    }
+
+    private fun sourceLabel(): String = Prefs.albumFilter(this) ?: "All Gallery favourites"
+
+    private fun paletteLabel(index: Int) = when (index) {
+        1 -> "Colour 2"
+        2 -> "Colour 3"
+        3 -> "Colour 4"
+        else -> "Colour 1 (default)"
+    }
+
+    private fun showTriggerPicker() {
+        val labels = arrayOf(
+            "Home screen (unlock or idle)",
+            "Unlock on home only",
+            "Silent notification"
+        )
+        val current = Prefs.triggerMode(this)
+        AlertDialog.Builder(this)
+            .setTitle("When to update colours")
+            .setSingleChoiceItems(labels, current) { dialog, which ->
+                Prefs.setTriggerMode(this, which)
+                if (which == Prefs.TRIGGER_NOTIFICATION &&
+                    Build.VERSION.SDK_INT >= 33 &&
+                    checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
+                }
+                PaletteService.instance?.onSettingsChanged()
+                refresh()
+                dialog.dismiss()
+            }
+            .show()
+    }
+
+    private fun showSourcePicker() {
+        if (checkSelfPermission(mediaPermission) != PackageManager.PERMISSION_GRANTED) {
+            toast("Allow photo access first")
+            return
+        }
+        val albums = runCatching { Wallpapers.albums(this) }.getOrDefault(emptyList())
+        val labels = (listOf("All Gallery favourites") + albums.map { (name, count) -> "$name ($count)" }).toTypedArray()
+        val values: List<String?> = listOf(null) + albums.map { it.first }
+        val current = Prefs.albumFilter(this)
+        val checked = values.indexOfFirst { it == current }.let { if (it >= 0) it else 0 }
+
+        AlertDialog.Builder(this)
+            .setTitle("Photo source")
+            .setSingleChoiceItems(labels, checked) { dialog, which ->
+                Prefs.setAlbumFilter(this, values[which])
+                Prefs.setQueue(this, emptyList())
+                PaletteService.instance?.onSettingsChanged()
+                refresh()
+                dialog.dismiss()
+            }
+            .show()
+    }
+
+    private fun showPalettePicker() {
+        val labels = arrayOf(
+            "Colour 1 (default)",
+            "Colour 2",
+            "Colour 3",
+            "Colour 4"
+        )
+        val current = Prefs.paletteIndex(this)
+        AlertDialog.Builder(this)
+            .setTitle("Suggested palette")
+            .setSingleChoiceItems(labels, current) { dialog, which ->
+                Prefs.setPaletteIndex(this, which)
+                refresh()
+                dialog.dismiss()
+            }
+            .show()
+    }
+
+    /** "Last change: 12 minutes ago · next in 108 min" (or "due while screen is off"). */
     private fun lastChangeText(): String {
         val last = Prefs.lastChange(this)
-        if (last == 0L) return "No wallpaper change yet"
+        val pending = if (Prefs.palettePending(this)) " · colours pending" else ""
+        if (last == 0L) return "No wallpaper change yet$pending"
         val now = System.currentTimeMillis()
         val ago = DateUtils.getRelativeTimeSpanString(last, now, DateUtils.MINUTE_IN_MILLIS)
         val left = (last + Prefs.intervalMinutes(this) * 60_000L - now) / 60_000
         return "Last change: $ago · " +
-            if (left > 0) "next possible in $left min" else "due at the next screen off"
+            (if (left > 0) "next possible in $left min" else "due while screen is off") +
+            pending
     }
 
     // --- view helpers -------------------------------------------------------
@@ -267,6 +564,19 @@ class MainActivity : Activity() {
         })
     }
 
+    private fun pickerRow(title: String, initialValue: String, onClick: (TextView) -> Unit): Pair<LinearLayout, TextView> {
+        val subView = TextView(this).apply { text = initialValue; textSize = 13f; setTextColor(accent) }
+        val r = row().apply {
+            addView(LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(TextView(context).apply { text = title; textSize = 16f; setTextColor(fg) })
+                addView(subView)
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            setOnClickListener { onClick(subView) }
+        }
+        return r to subView
+    }
+
     private fun switchRow(title: String, subtitle: String?, on: Boolean, onChange: (Boolean) -> Unit) =
         row().apply {
             addView(label(title, subtitle), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -290,6 +600,20 @@ class MainActivity : Activity() {
             addView(label(title, subtitle), LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             setOnClickListener { onClick() }
         }
+
+    private fun smallButton(label: String, enabledState: Boolean, onClick: () -> Unit) = Button(this).apply {
+        text = label
+        isAllCaps = false
+        textSize = 13.5f
+        alpha = if (enabledState) 1f else 0.45f
+        setTextColor(accent)
+        background = GradientDrawable().apply {
+            setColor(Color.TRANSPARENT)
+            setStroke((1.5f * dp).toInt().coerceAtLeast(1), accent)
+            cornerRadius = 12 * dp
+        }
+        setOnClickListener { onClick() }
+    }
 
     private fun bigButton(label: String, primary: Boolean, onClick: () -> Unit) = Button(this).apply {
         this.text = label
