@@ -206,6 +206,7 @@ class PaletteService : AccessibilityService() {
         if (!isScreenOn() && Prefs.enabled(this) && !Prefs.palettePending(this)) {
             if (Prefs.isDue(this) && !isPowerSave()) prepareWallpaper() else scheduleNextWallpaperAlarm()
         }
+        ChameleonTileService.requestUpdate(this)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -225,6 +226,7 @@ class PaletteService : AccessibilityService() {
         runCatching { contentResolver.unregisterContentObserver(themeObserver) }
         hideOverlay()
         cachedPreview = null
+        ChameleonTileService.requestUpdate(this)
         super.onDestroy()
     }
 
@@ -289,6 +291,7 @@ class PaletteService : AccessibilityService() {
                 cancelWallpaperAlarm()
             }
         }
+        ChameleonTileService.requestUpdate(this)
     }
 
     // --- scheduling & wallpaper rotation ------------------------------------
@@ -377,6 +380,7 @@ class PaletteService : AccessibilityService() {
                     preparing = false
                     if (set) {
                         if (bmp != null) cachedPreview = bmp
+                        ChameleonTileService.requestUpdate(this)
                         if (Prefs.triggerMode(this) == Prefs.TRIGGER_NOTIFICATION) {
                             showPendingNotification()
                         } else if (isScreenOn() && !isLocked() && !attemptedThisUnlock &&
@@ -425,6 +429,7 @@ class PaletteService : AccessibilityService() {
                     } else {
                         if (bmp != null) cachedPreview = bmp
                         Prefs.setPalettePending(this, true)
+                        ChameleonTileService.requestUpdate(this)
                         refreshPalette(fromHome = fromHome)
                     }
                 }
@@ -896,6 +901,7 @@ class PaletteService : AccessibilityService() {
             Outcome.SCREEN_OFF -> {
                 if (root() != null) performGlobalAction(GLOBAL_ACTION_HOME)
                 hideOverlay()
+                ChameleonTileService.requestUpdate(this)
                 return
             }
             Outcome.FAILED -> {
@@ -911,6 +917,7 @@ class PaletteService : AccessibilityService() {
             }
         }
 
+        ChameleonTileService.requestUpdate(this)
         leaveWallpaperAndStyle(launchedFromHome, finishedRunId)
         val hideDelayMs = when (outcome) {
             Outcome.SUCCESS -> if (Prefs.iconsToo(this)) ICONS_SETTLE_MS else NO_ICONS_SETTLE_MS
