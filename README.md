@@ -56,3 +56,7 @@ Or tap *Copy debug log* in the app (includes a state summary and recent log
 lines; failed runs also dump the active `dressroom` view IDs). If the palette
 screen layout changes after a One UI update, check the logged IDs or dump the
 screen with `adb shell uiautomator dump` and update `PaletteService.kt`.
+
+## License
+
+[MIT](LICENSE)
