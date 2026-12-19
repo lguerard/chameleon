@@ -33,12 +33,16 @@ ID, so it works whatever the phone's language.
    a normal image, not a live wallpaper.
 6. Tap *Change wallpaper now* to test the whole flow.
 
-After that it runs by itself, at most once per interval (default 120 min): the
-picture changes while the screen is off (when the screen turns off or via a
-scheduled background alarm during long sleep, paused in power-saving mode), and
-the colours refresh according to your chosen mode—automatically on the home
-screen, only at unlock onto home, or via a silent 1-tap notification—behind a
-cover showing the new wallpaper (tap it to cancel).
+After that the picture rotates silently by itself while the screen is off (at
+most once per interval, default 120 min, triggered when the screen turns off or
+via a scheduled background alarm during long sleep, paused in power-saving
+mode). By default, Chameleon never hijacks your screen: it shows a discreet
+non-blocking *Match colours* pill on the home screen alongside a silent
+notification (with thumbnail, *Skip* button, and swipe-to-dismiss) so the
+One UI colour palette updates only when you tap. You can also switch to *Silent
+notification & tile only* or an optional *Automatic when home is idle (5 s)*
+mode. When applying colours, the screen stays covered behind a frozen
+screenshot (or the new wallpaper if capture fails) that fades out at the end.
 
 You can also add the **Chameleon** Quick Settings tile to apply pending colours
 or rotate to a new wallpaper in one tap, pick a specific Gallery album instead of

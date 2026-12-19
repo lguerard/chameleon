@@ -39,15 +39,26 @@ makes One UI's colour palette follow each picture.
   and scaled to full physical screen size), wait up to 5 s for
   `WallpaperManager.OnColorsChangedListener` (`WallpaperColors`), pre-decode a
   <=1080 px preview bitmap for the overlay, and mark the palette as pending.
-- Trigger modes (`Prefs.triggerMode`):
-  - `TRIGGER_HOME_AUTO` (default): never right at unlock. Once unlocked, the
-    home screen is polled every 500 ms; the flow runs only after it has been in
-    front without a break, and with no launcher tap/scroll/window change, for 3 s
-    (`TYPE_WINDOW_CONTENT_CHANGED` ignored). Leaving it restarts the count.
-  - `TRIGGER_UNLOCK_ONLY`: only at unlock onto the home screen.
-  - `TRIGGER_NOTIFICATION`: posts a silent low-importance notification
-    (`PaletteService.NOTIF_ID`) launching `ApplyPaletteActivity`.
-  Auto-triggers also pause during power-save mode and active/ringing calls.
+- Trigger modes (`Prefs.triggerMode`, migrated to `TRIGGER_HOME_PILL` in prefs v2):
+  - `TRIGGER_HOME_PILL` (default): never hijacks the screen. Shows a discreet
+    non-blocking floating *Match colours* pill (`TYPE_ACCESSIBILITY_OVERLAY`,
+    `FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL`) on the unlocked home desktop
+    (600 ms delay, auto-hides after 6 s, dismissed on tap outside / scroll /
+    app switch / `✕`, and hidden before `takeScreenshot`) alongside a silent
+    low-importance notification (`PaletteService.NOTIF_ID`) with wallpaper
+    thumbnail, *Skip* action, and swipe-to-dismiss
+    (`WallpaperAlarmReceiver.ACTION_DISMISS_PENDING` clears `palettePending`
+    and hides the pill).
+  - `TRIGGER_NOTIFICATION`: silent notification and Quick Settings tile only.
+  - `TRIGGER_HOME_AUTO`: optional automatic update after 5 s completely
+    untouched on a verified home desktop (`isHomeDesktopReady()` rejects IME,
+    split-screen, multi-window/PiP, large/active system panels, editable focus,
+    and launcher drawers/recents/folders/search). Scrolling or tapping cancels
+    for the rest of the unlock session; no 500 ms unlock ambush.
+  - Screen-off alarm scheduling continues even when `palettePending` is true so
+    subsequent intervals keep rotating wallpaper during long idle periods.
+  Auto-triggers and the home pill also pause during power-save mode and
+  active/ringing calls.
 - Quick Settings tile (`ChameleonTileService`): shows pending/next-change state
   and launches `ApplyPaletteActivity` (`ACTION_APPLY_PALETTE` if pending, else
   `ACTION_NEXT_WALLPAPER`).
