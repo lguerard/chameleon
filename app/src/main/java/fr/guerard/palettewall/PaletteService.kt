@@ -396,7 +396,7 @@ class PaletteService : AccessibilityService() {
      * Runs [action] to set a wallpaper and waits briefly for Android's [WallpaperColors]
      * callback so One UI's palette suggestions are up to date when Dressroom opens.
      */
-    private fun setWallpaperAndWaitColors(action: () -> Long? = { Wallpapers.setNextFavourite(this) }): Long? {
+    private fun setWallpaperAndWaitColors(action: () -> String? = { Wallpapers.setNextFavourite(this) }): String? {
         val wm = getSystemService(WallpaperManager::class.java)
         val latch = CountDownLatch(1)
         val listener = WallpaperManager.OnColorsChangedListener { colors, which ->
@@ -464,14 +464,14 @@ class PaletteService : AccessibilityService() {
     fun runExcludeAndNext(fromHome: Boolean = false) =
         runWallpaperAction(fromHome, "No other photo available") { Wallpapers.excludeCurrentAndNext(this) }
 
-    private fun runWallpaperAction(fromHome: Boolean, emptyToast: String, action: () -> Long?) {
+    private fun runWallpaperAction(fromHome: Boolean, emptyToast: String, action: () -> String?) {
         if (running || preparing) return
         val lock = getSystemService(PowerManager::class.java)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Chameleon:wallpaper")
         lock.acquire(60_000)
         preparing = true
         Thread {
-            var id: Long? = null
+            var id: String? = null
             var bmp: Bitmap? = null
             try {
                 id = setWallpaperAndWaitColors(action)

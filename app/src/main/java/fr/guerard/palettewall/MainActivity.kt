@@ -60,9 +60,13 @@ class MainActivity : Activity() {
     private var lastChange: TextView? = null
     private var triggerSummary: TextView? = null
     private var sourceSummary: TextView? = null
+    private var immichSummary: TextView? = null
+    private var syncSummary: TextView? = null
+    private var syncRowView: LinearLayout? = null
     private var paletteSummary: TextView? = null
     private var intervalEdit: EditText? = null
     private var suppressIntervalWatch = false
+    private var syncingImmich = false
     private val saveIntervalRunnable = Runnable { commitInterval(normalize = false) }
 
     private val mediaPermission =
@@ -98,7 +102,7 @@ class MainActivity : Activity() {
                     setTextColor(accent)
                 })
                 addView(TextView(context).apply {
-                    this.text = "Your Gallery favourites, with matching system colours."
+                    this.text = "Your Gallery & Immich favourites, with matching colours."
                     textSize = 14f
                     setTextColor(subtext)
                 })
@@ -126,6 +130,19 @@ class MainActivity : Activity() {
             sourceSummary = sub
             showSourcePicker()
         }.also { sourceSummary = it.second }.first)
+
+        options.addView(pickerRow("Immich server", immichStatusLabel()) { sub ->
+            immichSummary = sub
+            showImmichDialog()
+        }.also { immichSummary = it.second }.first)
+
+        val syncPair = pickerRow("Sync local favourites → Immich", "Mark your Gallery favourites on Immich") { sub ->
+            syncSummary = sub
+            startImmichSync()
+        }
+        syncRowView = syncPair.first
+        syncSummary = syncPair.second
+        options.addView(syncPair.first)
 
         options.addView(switchRow(
             "Portrait photos only",
@@ -198,11 +215,14 @@ class MainActivity : Activity() {
             }.getOrDefault(-1)
             val batteryOk = getSystemService(PowerManager::class.java)
                 .isIgnoringBatteryOptimizations(packageName)
+            val immichFavs = ImmichClient.loadCachedFavourites(this).size
             val header = "state: enabled=${Prefs.enabled(this)}, trigger=${Prefs.triggerMode(this)}, " +
-                "source=${Prefs.albumFilter(this) ?: "favourites"}, portraitOnly=${Prefs.portraitOnly(this)}, " +
-                "paletteIdx=${Prefs.paletteIndex(this)}, interval=${Prefs.intervalMinutes(this)}min, " +
-                "batteryOk=$batteryOk, directActivity=${Prefs.paletteActivityClass(this) ?: "none"}, " +
-                "excluded=${Prefs.excludedIds(this).size}, history=${Prefs.history(this).size}, " +
+                "sourceMode=${Prefs.sourceMode(this)}, album=${Prefs.albumFilter(this) ?: "none"}, " +
+                "immich=${Prefs.immichConfigured(this)}, immichFavs=$immichFavs, " +
+                "portraitOnly=${Prefs.portraitOnly(this)}, paletteIdx=${Prefs.paletteIndex(this)}, " +
+                "interval=${Prefs.intervalMinutes(this)}min, batteryOk=$batteryOk, " +
+                "directActivity=${Prefs.paletteActivityClass(this) ?: "none"}, " +
+                "excluded=${Prefs.excludedKeys(this).size}, history=${Prefs.historyKeys(this).size}, " +
                 "pending=${Prefs.palettePending(this)}, retries=${Prefs.paletteRetries(this)}, " +
                 "themeState=$themeState, service=${PaletteService.instance != null}"
             // An app can read its own log lines without adb.
@@ -269,26 +289,45 @@ class MainActivity : Activity() {
 
     /** Rebuilds the setup checklist and current wallpaper card; tapping a missing item does the fix. */
     private fun refresh() {
+        val sourceMode = Prefs.sourceMode(this)
+        val immichConfigured = Prefs.immichConfigured(this)
         triggerSummary?.text = triggerLabel(Prefs.triggerMode(this))
         sourceSummary?.text = sourceLabel()
+        immichSummary?.text = immichStatusLabel()
+        syncRowView?.visibility = if (immichConfigured) android.view.View.VISIBLE else android.view.View.GONE
         paletteSummary?.text = paletteLabel(Prefs.paletteIndex(this))
 
         setup.removeAllViews()
         val hasPhotos = checkSelfPermission(mediaPermission) == PackageManager.PERMISSION_GRANTED
-        val candidateCount = if (hasPhotos) runCatching { Wallpapers.candidateIds(this).size }.getOrDefault(-1) else -1
+        val candidateCount = if (hasPhotos || sourceMode == Prefs.SOURCE_IMMICH_FAVS) {
+            runCatching { Wallpapers.candidateKeys(this, allowNetwork = false).size }.getOrDefault(-1)
+        } else {
+            -1
+        }
         val album = Prefs.albumFilter(this)
         val photoSubtitle = when {
+            !hasPhotos && sourceMode == Prefs.SOURCE_IMMICH_FAVS -> "Optional — needed for Gallery or syncing favourites"
             !hasPhotos -> "Tap and choose \"Allow all\""
             candidateCount < 0 -> "Photos unknown"
+            sourceMode == Prefs.SOURCE_IMMICH_FAVS -> "$candidateCount Immich favourites"
+            sourceMode == Prefs.SOURCE_BOTH_FAVS -> "$candidateCount combined favourites"
             album == null -> "$candidateCount favourites found"
             else -> "$candidateCount photos in $album"
         }
 
         setup.addView(statusRow(
-            hasPhotos,
+            hasPhotos || sourceMode == Prefs.SOURCE_IMMICH_FAVS,
             if (hasPhotos) "Photo access" else "Allow photo access",
             photoSubtitle
         ) { if (!hasPhotos) requestPermissions(arrayOf(mediaPermission), 1) })
+
+        if (sourceMode != Prefs.SOURCE_LOCAL || immichConfigured) {
+            setup.addView(statusRow(
+                immichConfigured,
+                if (immichConfigured) "Immich connected" else "Connect Immich server",
+                immichStatusLabel()
+            ) { showImmichDialog() })
+        }
 
         val service = PaletteService.instance != null
         setup.addView(statusRow(
@@ -330,13 +369,14 @@ class MainActivity : Activity() {
             ) { requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2) })
         }
 
-        rebuildCurrentSection(hasPhotos)
+        val hasSources = hasPhotos || (sourceMode == Prefs.SOURCE_IMMICH_FAVS && immichConfigured)
+        rebuildCurrentSection(hasSources)
     }
 
-    private fun rebuildCurrentSection(hasPhotos: Boolean) {
+    private fun rebuildCurrentSection(hasSources: Boolean) {
         currentSection.removeAllViews()
         val preview = Wallpapers.loadPreviewBitmap(this, px(128))
-        val (shown, total) = if (hasPhotos) {
+        val (shown, total) = if (hasSources) {
             runCatching { Wallpapers.queueProgress(this) }.getOrDefault(0 to 0)
         } else {
             0 to 0
@@ -344,7 +384,7 @@ class MainActivity : Activity() {
 
         val infoCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            if (hasPhotos && total > 0) {
+            if (hasSources && total > 0) {
                 addView(TextView(context).apply {
                     text = "$shown of $total in this round"
                     textSize = 15f
@@ -376,8 +416,8 @@ class MainActivity : Activity() {
             addView(infoCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         })
 
-        val hasHistory = Prefs.history(this).isNotEmpty()
-        val hasCurrent = Prefs.lastId(this) >= 0L
+        val hasHistory = Prefs.historyKeys(this).isNotEmpty()
+        val hasCurrent = Prefs.lastKey(this) != null
         currentSection.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, px(4), 0, px(4))
@@ -405,7 +445,7 @@ class MainActivity : Activity() {
             )
         })
 
-        val excludedCount = Prefs.excludedIds(this).size
+        val excludedCount = Prefs.excludedKeys(this).size
         if (excludedCount > 0) {
             currentSection.addView(TextView(this).apply {
                 text = "$excludedCount excluded · tap to restore"
@@ -439,7 +479,19 @@ class MainActivity : Activity() {
         else -> "Home pill & notification (recommended)"
     }
 
-    private fun sourceLabel(): String = Prefs.albumFilter(this) ?: "All Gallery favourites"
+    private fun sourceLabel(): String = when (Prefs.sourceMode(this)) {
+        Prefs.SOURCE_IMMICH_FAVS -> "Immich favourites"
+        Prefs.SOURCE_BOTH_FAVS -> "Gallery + Immich favourites"
+        else -> Prefs.albumFilter(this) ?: "All Gallery favourites"
+    }
+
+    private fun immichStatusLabel(): String {
+        if (!Prefs.immichConfigured(this)) return "Not configured"
+        val host = runCatching { Uri.parse(Prefs.immichUrl(this)).host }.getOrNull()
+            ?.takeIf { it.isNotBlank() } ?: Prefs.immichUrl(this)
+        val count = ImmichClient.loadCachedFavourites(this).size
+        return if (Prefs.immichSyncedAt(this) > 0L) "$host · $count favourites" else host
+    }
 
     private fun paletteLabel(index: Int) = when (index) {
         1 -> "Colour 2"
@@ -479,26 +531,162 @@ class MainActivity : Activity() {
     }
 
     private fun showSourcePicker() {
-        if (checkSelfPermission(mediaPermission) != PackageManager.PERMISSION_GRANTED) {
-            toast("Allow photo access first")
-            return
+        val hasPhotos = checkSelfPermission(mediaPermission) == PackageManager.PERMISSION_GRANTED
+        val albums = if (hasPhotos) runCatching { Wallpapers.albums(this) }.getOrDefault(emptyList()) else emptyList()
+
+        val labels = mutableListOf(
+            "All Gallery favourites",
+            "Immich favourites",
+            "Gallery + Immich favourites"
+        )
+        val choices = mutableListOf<Pair<Int, String?>>(
+            Prefs.SOURCE_LOCAL to null,
+            Prefs.SOURCE_IMMICH_FAVS to null,
+            Prefs.SOURCE_BOTH_FAVS to null
+        )
+        for ((name, count) in albums) {
+            labels += "$name ($count)"
+            choices += Prefs.SOURCE_LOCAL to name
         }
-        val albums = runCatching { Wallpapers.albums(this) }.getOrDefault(emptyList())
-        val labels = (listOf("All Gallery favourites") + albums.map { (name, count) -> "$name ($count)" }).toTypedArray()
-        val values: List<String?> = listOf(null) + albums.map { it.first }
-        val current = Prefs.albumFilter(this)
-        val checked = values.indexOfFirst { it == current }.let { if (it >= 0) it else 0 }
+
+        val curMode = Prefs.sourceMode(this)
+        val curAlbum = if (curMode == Prefs.SOURCE_LOCAL) Prefs.albumFilter(this) else null
+        val checked = choices.indexOfFirst { it.first == curMode && it.second == curAlbum }.let { if (it >= 0) it else 0 }
 
         AlertDialog.Builder(this)
             .setTitle("Photo source")
-            .setSingleChoiceItems(labels, checked) { dialog, which ->
-                Prefs.setAlbumFilter(this, values[which])
-                Prefs.setQueue(this, emptyList())
+            .setSingleChoiceItems(labels.toTypedArray(), checked) { dialog, which ->
+                val (mode, album) = choices[which]
+                Prefs.setSourceMode(this, mode)
+                Prefs.setAlbumFilter(this, album)
+                Prefs.setQueueKeys(this, emptyList())
                 PaletteService.instance?.onSettingsChanged()
                 refresh()
                 dialog.dismiss()
+                if (mode != Prefs.SOURCE_LOCAL) {
+                    if (!Prefs.immichConfigured(this)) {
+                        showImmichDialog()
+                    } else {
+                        refreshImmichInBackground()
+                    }
+                }
             }
             .show()
+    }
+
+    private fun showImmichDialog() {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(px(20), px(12), px(20), px(4))
+        }
+        val urlInput = EditText(this).apply {
+            hint = "https://immich.example.com"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setText(Prefs.immichUrl(this@MainActivity))
+            setSingleLine(true)
+        }
+        val keyInput = EditText(this).apply {
+            hint = "API key (asset.read, asset.view, asset.update)"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setText(Prefs.immichApiKey(this@MainActivity))
+            setSingleLine(true)
+        }
+        container.addView(TextView(this).apply {
+            text = "Immich → Account Settings → API Keys.\nScopes: asset.read, asset.view (plus asset.update for syncing local favourites)."
+            textSize = 12.5f
+            setTextColor(subtext)
+            setPadding(0, 0, 0, px(10))
+        })
+        container.addView(urlInput)
+        container.addView(keyInput)
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle("Immich server")
+            .setView(container)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Save & test") { _, _ ->
+                val rawUrl = urlInput.text?.toString().orEmpty()
+                val rawKey = keyInput.text?.toString().orEmpty()
+                val normalized = ImmichClient.normalizeBaseUrl(rawUrl)
+                if (normalized.isEmpty() || rawKey.isBlank()) {
+                    toast("Enter both server URL and API key")
+                    return@setPositiveButton
+                }
+                Prefs.setImmichUrl(this, normalized)
+                Prefs.setImmichApiKey(this, rawKey)
+                immichSummary?.text = "Testing connection…"
+                refresh()
+                Thread {
+                    val res = ImmichClient.fetchFavourites(normalized, rawKey)
+                    runOnUiThread {
+                        res.onSuccess { list ->
+                            ImmichClient.saveCachedFavourites(this, list)
+                            toast("Connected: ${list.size} favourite photos")
+                            refresh()
+                        }.onFailure { e ->
+                            toast("Immich error: ${e.message ?: e.javaClass.simpleName}")
+                            refresh()
+                        }
+                    }
+                }.start()
+            }
+
+        if (Prefs.immichConfigured(this)) {
+            builder.setNeutralButton("Disconnect") { _, _ ->
+                Prefs.setImmichUrl(this, "")
+                Prefs.setImmichApiKey(this, "")
+                ImmichClient.clearCache(this)
+                if (Prefs.sourceMode(this) != Prefs.SOURCE_LOCAL) {
+                    Prefs.setSourceMode(this, Prefs.SOURCE_LOCAL)
+                    Prefs.setQueueKeys(this, emptyList())
+                }
+                toast("Immich disconnected")
+                refresh()
+            }
+        }
+        builder.show()
+    }
+
+    private fun refreshImmichInBackground() {
+        if (!Prefs.immichConfigured(this)) return
+        Thread {
+            val res = ImmichClient.refreshFavouritesIfStale(this, force = true)
+            runOnUiThread {
+                res.onFailure { e ->
+                    toast("Immich sync failed: ${e.message ?: e.javaClass.simpleName}")
+                }
+                refresh()
+            }
+        }.start()
+    }
+
+    private fun startImmichSync() {
+        if (syncingImmich) return
+        if (!Prefs.immichConfigured(this)) {
+            showImmichDialog()
+            return
+        }
+        if (checkSelfPermission(mediaPermission) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(mediaPermission), 1)
+            return
+        }
+        syncingImmich = true
+        syncSummary?.text = "Syncing local favourites…"
+        Thread {
+            val res = ImmichClient.syncLocalFavouritesToImmich(this)
+            runOnUiThread {
+                syncingImmich = false
+                if (res.error != null) {
+                    syncSummary?.text = "Error: ${res.error}"
+                    toast("Sync failed: ${res.error}")
+                } else {
+                    val msg = "Synced ${res.synced} · ${res.alreadyFavourite} already in Immich · ${res.notOnServer} not on server"
+                    syncSummary?.text = msg
+                    toast(msg)
+                }
+                refresh()
+            }
+        }.start()
     }
 
     private fun showPalettePicker() {
