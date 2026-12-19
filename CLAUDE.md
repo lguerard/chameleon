@@ -106,7 +106,7 @@ makes One UI's colour palette follow each picture.
 ## Build
 
 No local Android SDK assumed. GitHub Actions (`.github/workflows/build.yml`)
-builds the minified release APK, only on `v*` tag pushes, with Gradle 8.11.1 / AGP 8.7.3, signed (release too) with the committed
+builds the minified release APK on `v*` tag pushes or a manual run with a version, with Gradle 8.11.1 / AGP 8.7.3, signed (release too) with the committed
 `app/debug.keystore` so updates install over each other. Artifact:
 `chameleon-apk`. Install with `adb install -r app-release.apk`.
 
@@ -122,4 +122,7 @@ release notes from them: `<type>(<scope>): <icon> <short description>`, first
 line under 78 characters. Types that appear in the notes: `feat`, `fix`, `perf`,
 `refactor`, `docs`, `ci`, `build`; `chore`, `style`, `test`, `wip` are skipped.
 Release: `git tag vX.Y.Z && git push origin vX.Y.Z` builds the APK and publishes
-a GitHub release whose notes come from `git cliff --latest`.
+a GitHub release whose notes come from `git cliff --latest`. Without pushing a
+tag (cloud sessions can't): run the "Build APK" workflow by hand (Actions tab,
+or `workflow_dispatch` with input `version` = `X.Y.Z`) on `main`; it creates the
+`vX.Y.Z` tag itself, then builds and publishes the same way.

@@ -3,6 +3,14 @@ name: Build APK
 on:
   push:
     tags: ["v*"]
+  # Manual release from the Actions tab: builds the chosen branch (normally main)
+  # as the given version and publishes it like a tag push. The tag is only
+  # created on GitHub by the release step, so a failed build leaves none behind.
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, e.g. 1.5.1 (tagged v1.5.1)"
+        required: true
 
 permissions:
   contents: write
@@ -20,6 +28,25 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Release tag
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            V="${INPUT_VERSION#v}"
+            if ! [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Version must look like 1.2.3, got '$INPUT_VERSION'"; exit 1
+            fi
+            TAG="v$V"
+            if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+              echo "::error::Tag $TAG already exists"; exit 1
+            fi
+            git tag "$TAG" # local, for git-cliff's release notes
+          else
+            TAG="$GITHUB_REF_NAME"
+          fi
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.11.1"
@@ -28,7 +55,7 @@ jobs:
       - name: Version from tag
         id: version
         run: |
-          V="${GITHUB_REF_NAME#v}"
+          V="${TAG#v}"
           IFS='.' read -r MA MI PA <<< "$V"
           echo "args=-PversionName=$V -PversionCode=$(( MA * 10000 + MI * 100 + PA ))" >> "$GITHUB_OUTPUT"
 
@@ -36,7 +63,7 @@ jobs:
         run: gradle assembleRelease --no-daemon ${{ steps.version.outputs.args }}
 
       - name: Name the APK
-        run: cp app/build/outputs/apk/release/app-release.apk "chameleon-${GITHUB_REF_NAME//\//-}.apk"
+        run: cp app/build/outputs/apk/release/app-release.apk "chameleon-${TAG//\//-}.apk"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -54,6 +81,8 @@ jobs:
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
-          name: Chameleon ${{ github.ref_name }}
+          name: Chameleon ${{ env.TAG }}
+          tag_name: ${{ env.TAG }}
+          target_commitish: ${{ github.sha }}
           body_path: RELEASE_NOTES.md
           files: chameleon-*.apk
