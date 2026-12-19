@@ -50,6 +50,16 @@ favourites, filter to portrait photos only, choose suggested palette 1–4, go
 back to the previous wallpaper, or exclude photos locally without editing your
 Gallery. Photos are shuffled with no repeats within each round.
 
+### Immich favourites
+
+Chameleon can also rotate photos from your **Immich** favourites (alone or
+combined with Gallery favourites) and mark your existing local Gallery
+favourites as favourites on Immich in one tap (matched by SHA-1 checksum).
+Create an API key in **Immich → Account Settings → API Keys** with
+`asset.read` and `asset.view` (plus `asset.update` if you use *Sync local
+favourites → Immich*), then configure the server URL and key under
+**Behaviour → Immich server**.
+
 ## Debugging
 
 ```bash

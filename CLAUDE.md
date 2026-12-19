@@ -80,14 +80,25 @@ makes One UI's colour palette follow each picture.
   for the next unlock); max 2 auto-retries; dumps `dressroom` view
   IDs on failure/timeout; goes straight home from home-screen/tile launches (or
   backs out when run from Chameleon).
-- Options and UI in `MainActivity`: Setup checklist (photo access,
-  accessibility service, `WRITE_SECURE_SETTINGS`, unrestricted battery,
-  notifications when needed); Behaviour pickers/switches (auto on/off, trigger
-  mode, photo source, portrait-only, suggested palette 1–4, lock screen too,
-  icons too, hide flash, debounced interval >= 1 min); Current card (rounded
-  preview, round progress `shown of total`, pending status, Previous / Exclude
-  photo / Restore excluded); Actions (`Change wallpaper now`, `Only re-apply
-  the palette`, `Copy debug log` with full state header).
+- Options and UI in `MainActivity`: Setup checklist (photo access, Immich
+  connection when active, accessibility service, `WRITE_SECURE_SETTINGS`,
+  unrestricted battery, notifications when needed); Behaviour pickers/switches
+  (auto on/off, trigger mode, photo source, Immich server, 1-tap local → Immich
+  favourite sync, portrait-only, suggested palette 1–4, lock screen too, icons
+  too, hide flash, debounced interval >= 1 min); Current card (rounded preview,
+  round progress `shown of total`, pending status, Previous / Exclude photo /
+  Restore excluded); Actions (`Change wallpaper now`, `Only re-apply the
+  palette`, `Copy debug log` with full state header, never logging URL/key).
+- Immich favourites (`ImmichClient`): pure-SDK REST client (`HttpURLConnection`,
+  `org.json`, SHA-1 via `MessageDigest` + Base64). Lists `isFavorite = true`
+  images via `POST /api/search/metadata` (15-min JSON cache in
+  `cacheDir/immich_favs.json`), fetches previews via
+  `GET /api/assets/{id}/thumbnail?size=preview&edited=true` (original fallback,
+  LRU 5-file cache in `cacheDir/immich_cache/`), and syncs local
+  `IS_FAVORITE = 1` photos to Immich by SHA-1 checksum via
+  `PUT /api/assets`. Unified string keys (`<mediaStoreId>` or `immich:<uuid>`)
+  keep existing numeric prefs backwards-compatible. Required API key scopes:
+  `asset.read`, `asset.view`, and `asset.update` (for sync).
 
 ## Build
 
