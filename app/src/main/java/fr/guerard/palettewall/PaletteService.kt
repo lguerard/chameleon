@@ -21,6 +21,10 @@ import android.graphics.Bitmap
 import android.hardware.HardwareBuffer
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.Icon
 import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
@@ -31,12 +35,16 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import android.view.Display
+import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.FrameLayout
 import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -44,9 +52,10 @@ import java.util.concurrent.TimeUnit
 /**
  * Rotates the wallpaper while the screen is off (both on screen-off and on an
  * [AlarmManager] schedule during long idle periods), waits for Android's
- * [WallpaperColors] to update, and refreshes One UI's full colour palette on
- * the unlocked home screen (or on tap via notification / Quick Settings tile)
- * behind an overlay showing the new wallpaper:
+ * [WallpaperColors] to update, and refreshes One UI's full colour palette via
+ * a discreet non-blocking home pill / silent notification / Quick Settings tile
+ * (or optionally when the home desktop sits untouched for 5 s) behind a frozen
+ * screenshot cover:
  *
  *  Wallpaper and style -> Colour palette ->
  *  (if on: switch OFF + Apply) -> switch ON, icons option, Colour N + Apply -> exit.
@@ -70,6 +79,7 @@ class PaletteService : AccessibilityService() {
     private var activeTask: Runnable? = null
     private var leaveRunnable: Runnable? = null
     private var overlay: View? = null
+    private var homePill: View? = null
     private var cachedPreview: Bitmap? = null
     /** Backs the screenshot shown by the cover; released once the cover is gone. */
     private var screenshotBuffer: HardwareBuffer? = null
@@ -81,20 +91,29 @@ class PaletteService : AccessibilityService() {
     /** Unlock / home-screen trigger state for the current unlocked session. */
     private var attemptedThisUnlock = false
     private var userTouchedHome = false
-    /** When the unlocked home screen was first seen in front without a break (0: it isn't). */
-    private var homeSinceMs = 0L
-    /** Last unlock, tap, scroll or screen change on the home screen. */
-    private var lastHomeActivityMs = 0L
+    private var pillShownThisUnlock = false
+    private var lastLauncherClass: String? = null
 
-    /** The home screen app; the colour update only starts when it sits in front. */
+    /** The home screen app; watched to show the pill or detect an idle desktop. */
     private val launcher by lazy {
         packageManager.resolveActivity(
             Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME),
             PackageManager.MATCH_DEFAULT_ONLY
         )?.activityInfo?.packageName
     }
-    private val unlockCheck = Runnable { checkUnlockTrigger() }
     private val idleHome = Runnable { runIfHomeIdle() }
+    private val pillShowRunnable = Runnable { maybeShowHomePill() }
+    private val pillAutoHideRunnable = Runnable { hideHomePill() }
+    private val pillWatchRunnable = object : Runnable {
+        override fun run() {
+            if (homePill == null) return
+            if (!isHomeDesktopReady() || running || preparing || !Prefs.palettePending(this@PaletteService)) {
+                hideHomePill()
+            } else {
+                main.postDelayed(this, PILL_WATCH_MS)
+            }
+        }
+    }
 
     /**
      * Separate ground-truth signals that One UI applied a palette change:
@@ -120,8 +139,9 @@ class PaletteService : AccessibilityService() {
             )
             when (i.action) {
                 Intent.ACTION_SCREEN_OFF -> {
-                    main.removeCallbacks(unlockCheck)
                     main.removeCallbacks(idleHome)
+                    main.removeCallbacks(pillShowRunnable)
+                    hideHomePill()
                     if (running) {
                         Log.w(TAG, "Screen off during the flow: aborting")
                         finish(runId, Outcome.SCREEN_OFF)
@@ -147,17 +167,17 @@ class PaletteService : AccessibilityService() {
                     cancelWallpaperAlarm()
                     attemptedThisUnlock = false
                     userTouchedHome = false
-                    main.removeCallbacks(unlockCheck)
+                    pillShownThisUnlock = false
                     main.removeCallbacks(idleHome)
-                    homeSinceMs = 0L
-                    lastHomeActivityMs = SystemClock.elapsedRealtime()
-                    if (Prefs.triggerMode(c) == Prefs.TRIGGER_NOTIFICATION) {
-                        if (Prefs.palettePending(c)) showPendingNotification()
-                    } else if (Prefs.triggerMode(c) == Prefs.TRIGGER_HOME_AUTO) {
-                        // Never right at unlock: wait for the home screen to sit idle.
-                        armIdleHome()
-                    } else if (autoRunAllowed()) {
-                        main.postDelayed(unlockCheck, UNLOCK_CHECK_MS)
+                    main.removeCallbacks(pillShowRunnable)
+                    hideHomePill()
+                    when (Prefs.triggerMode(c)) {
+                        Prefs.TRIGGER_HOME_PILL -> {
+                            if (pillAllowed()) main.postDelayed(pillShowRunnable, PILL_SHOW_DELAY_MS)
+                        }
+                        Prefs.TRIGGER_HOME_AUTO -> {
+                            if (autoRunAllowed()) armIdleHome()
+                        }
                     }
                 }
             }
@@ -177,6 +197,7 @@ class PaletteService : AccessibilityService() {
 
     override fun onServiceConnected() {
         instance = this
+        Prefs.migrateIfNeeded(this)
         val nm = getSystemService(NotificationManager::class.java)
         val channel = NotificationChannel(NOTIF_CHANNEL, "Colour updates", NotificationManager.IMPORTANCE_LOW).apply {
             setShowBadge(false)
@@ -193,7 +214,7 @@ class PaletteService : AccessibilityService() {
             registerReceiver(screenReceiver, filter)
         }
         // The XML only lists Wallpaper and style; add the home screen app, whose
-        // package is only known at runtime, to notice when it is idle in front.
+        // package is only known at runtime, to detect the desktop for the pill / idle mode.
         launcher?.let { home ->
             serviceInfo = serviceInfo.apply { packageNames = arrayOf(DRESSROOM, home) }
         }
@@ -205,11 +226,11 @@ class PaletteService : AccessibilityService() {
             runCatching { contentResolver.registerContentObserver(uri, false, themeObserver) }
                 .onFailure { Log.w(TAG, "Cannot watch $uri", it) }
         }
-        Log.i(TAG, "Service connected (home screen: $launcher)")
-        if (Prefs.triggerMode(this) == Prefs.TRIGGER_NOTIFICATION && Prefs.palettePending(this)) {
+        Log.i(TAG, "Service connected (home screen: $launcher, trigger=${Prefs.triggerMode(this)})")
+        if (usesNotification() && Prefs.palettePending(this)) {
             showPendingNotification()
         }
-        if (!isScreenOn() && Prefs.enabled(this) && !Prefs.palettePending(this)) {
+        if (!isScreenOn() && Prefs.enabled(this)) {
             if (Prefs.isDue(this) && !isPowerSave()) prepareWallpaper() else scheduleNextWallpaperAlarm()
         }
         ChameleonTileService.requestUpdate(this)
@@ -230,6 +251,7 @@ class PaletteService : AccessibilityService() {
         main.removeCallbacksAndMessages(null)
         runCatching { unregisterReceiver(screenReceiver) }
         runCatching { contentResolver.unregisterContentObserver(themeObserver) }
+        hideHomePill()
         hideOverlay()
         cachedPreview = null
         ChameleonTileService.requestUpdate(this)
@@ -253,8 +275,11 @@ class PaletteService : AccessibilityService() {
 
     private fun isBusyContext() = isPowerSave() || isInCall()
 
+    private fun usesNotification(): Boolean =
+        Prefs.triggerMode(this).let { it == Prefs.TRIGGER_NOTIFICATION || it == Prefs.TRIGGER_HOME_PILL }
+
     private fun showPendingNotification() {
-        if (Prefs.triggerMode(this) != Prefs.TRIGGER_NOTIFICATION || !Prefs.palettePending(this)) return
+        if (!usesNotification() || !Prefs.palettePending(this)) return
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -269,13 +294,25 @@ class PaletteService : AccessibilityService() {
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val dismissPi = PendingIntent.getBroadcast(
+            this,
+            NOTIF_DISMISS_REQ,
+            Intent(this, WallpaperAlarmReceiver::class.java)
+                .setAction(WallpaperAlarmReceiver.ACTION_DISMISS_PENDING),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val skipAction = Notification.Action.Builder(null as Icon?, "Skip", dismissPi).build()
+        val thumb = cachedPreview ?: Wallpapers.loadPreviewBitmap(this, 256)
         val notif = Notification.Builder(this, NOTIF_CHANNEL)
             .setSmallIcon(R.drawable.ic_launcher_monochrome)
+            .setLargeIcon(thumb)
             .setContentTitle("New wallpaper ready")
             .setContentText("Tap to match One UI colours")
             .setAutoCancel(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(pi)
+            .setDeleteIntent(dismissPi)
+            .addAction(skipAction)
             .build()
         runCatching { getSystemService(NotificationManager::class.java).notify(NOTIF_ID, notif) }
     }
@@ -284,14 +321,30 @@ class PaletteService : AccessibilityService() {
         runCatching { getSystemService(NotificationManager::class.java).cancel(NOTIF_ID) }
     }
 
+    fun onNotificationDismissed() {
+        cancelPendingNotification()
+        hideHomePill()
+        Prefs.setPalettePending(this, false)
+        ChameleonTileService.requestUpdate(this)
+    }
+
     fun onSettingsChanged() {
-        if (Prefs.triggerMode(this) == Prefs.TRIGGER_NOTIFICATION && Prefs.palettePending(this)) {
+        if (usesNotification() && Prefs.palettePending(this)) {
             showPendingNotification()
         } else {
             cancelPendingNotification()
         }
+        if (Prefs.triggerMode(this) != Prefs.TRIGGER_HOME_PILL ||
+            !Prefs.enabled(this) ||
+            !Prefs.palettePending(this)
+        ) {
+            hideHomePill()
+        }
+        if (Prefs.triggerMode(this) != Prefs.TRIGGER_HOME_AUTO) {
+            main.removeCallbacks(idleHome)
+        }
         if (!isScreenOn()) {
-            if (Prefs.enabled(this) && !Prefs.palettePending(this)) {
+            if (Prefs.enabled(this)) {
                 scheduleNextWallpaperAlarm()
             } else {
                 cancelWallpaperAlarm()
@@ -311,7 +364,7 @@ class PaletteService : AccessibilityService() {
 
     private fun scheduleNextWallpaperAlarm() {
         cancelWallpaperAlarm()
-        if (!Prefs.enabled(this) || Prefs.palettePending(this) || isScreenOn()) return
+        if (!Prefs.enabled(this) || isScreenOn()) return
         val delayMs = (Prefs.lastChange(this) + Prefs.intervalMinutes(this) * 60_000L - System.currentTimeMillis())
             .coerceAtLeast(60_000L)
         val triggerAt = SystemClock.elapsedRealtime() + delayMs
@@ -331,7 +384,7 @@ class PaletteService : AccessibilityService() {
                 "Alarm skipped (enabled=${Prefs.enabled(this)}, running=$running, " +
                     "preparing=$preparing, screenOn=${isScreenOn()}, due=${Prefs.isDue(this)}, powerSave=${isPowerSave()})"
             )
-            if (!isScreenOn() && !Prefs.palettePending(this) && Prefs.enabled(this)) {
+            if (!isScreenOn() && Prefs.enabled(this)) {
                 scheduleNextWallpaperAlarm()
             }
             return
@@ -387,15 +440,11 @@ class PaletteService : AccessibilityService() {
                     if (set) {
                         if (bmp != null) cachedPreview = bmp
                         ChameleonTileService.requestUpdate(this)
-                        if (Prefs.triggerMode(this) == Prefs.TRIGGER_NOTIFICATION) {
+                        if (usesNotification()) {
                             showPendingNotification()
-                        } else if (Prefs.triggerMode(this) == Prefs.TRIGGER_HOME_AUTO) {
-                            armIdleHome()
-                        } else if (isScreenOn() && !isLocked() && !attemptedThisUnlock &&
-                            !userTouchedHome && autoRunAllowed()
-                        ) {
-                            main.removeCallbacks(unlockCheck)
-                            main.postDelayed(unlockCheck, UNLOCK_CHECK_MS)
+                        }
+                        if (!isScreenOn()) {
+                            scheduleNextWallpaperAlarm()
                         }
                     }
                 }
@@ -444,55 +493,151 @@ class PaletteService : AccessibilityService() {
         }.start()
     }
 
-    // --- unlock / idle home triggers ----------------------------------------
+    // --- home pill & hardened idle desktop triggers -------------------------
+
+    private fun pillAllowed() =
+        !running && !preparing && Prefs.enabled(this) && Prefs.palettePending(this) &&
+            Prefs.triggerMode(this) == Prefs.TRIGGER_HOME_PILL &&
+            !isBusyContext()
 
     private fun autoRunAllowed() =
         !running && !preparing && Prefs.enabled(this) && Prefs.palettePending(this) &&
             Prefs.paletteRetries(this) < MAX_AUTO_RETRIES &&
-            Prefs.triggerMode(this) != Prefs.TRIGGER_NOTIFICATION &&
+            Prefs.triggerMode(this) == Prefs.TRIGGER_HOME_AUTO &&
             !isBusyContext()
 
-    private fun isHomeReady() =
-        isScreenOn() && !isLocked() && rootInActiveWindow?.packageName?.toString() == launcher
-
-    private fun checkUnlockTrigger() {
-        if (autoRunAllowed() && !attemptedThisUnlock && !userTouchedHome && isHomeReady()) {
-            attemptedThisUnlock = true
-            Log.i(TAG, "Unlocked on home screen: updating the colours")
-            refreshPalette(fromHome = true)
+    private fun isHomeDesktopReady(): Boolean {
+        if (!isScreenOn() || isLocked()) return false
+        val home = launcher ?: return false
+        val active = rootInActiveWindow ?: return false
+        if (active.packageName?.toString() != home) return false
+        if (active.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.isEditable == true) return false
+        val cls = lastLauncherClass
+        if (cls != null && NON_DESKTOP_CLASSES.any { cls.contains(it, ignoreCase = true) }) {
+            return false
         }
+        val screenW = resources.displayMetrics.widthPixels
+        val screenH = resources.displayMetrics.heightPixels
+        val rect = Rect()
+        var appWindows = 0
+        for (w in windows) {
+            when (w.type) {
+                AccessibilityWindowInfo.TYPE_INPUT_METHOD,
+                AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER -> return false
+
+                AccessibilityWindowInfo.TYPE_APPLICATION -> {
+                    if (w.root?.packageName?.toString() != packageName) appWindows++
+                }
+
+                AccessibilityWindowInfo.TYPE_SYSTEM -> {
+                    if (w.isFocused || w.isActive) return false
+                    w.getBoundsInScreen(rect)
+                    if (rect.height() > screenH / 3 && rect.width() > screenW / 3) return false
+                }
+            }
+        }
+        return appWindows <= 1
     }
 
-    private fun homeWatchAllowed() =
-        Prefs.triggerMode(this) == Prefs.TRIGGER_HOME_AUTO && autoRunAllowed() &&
-            !attemptedThisUnlock && isScreenOn()
+    private fun maybeShowHomePill() {
+        if (homePill != null || pillShownThisUnlock || !pillAllowed() || !isHomeDesktopReady()) return
+        pillShownThisUnlock = true
+        val dp = resources.displayMetrics.density
+        fun px(v: Int) = (v * dp).toInt()
 
-    /**
-     * Starts (or keeps) watching the home screen. The colour update only runs once
-     * the unlocked home screen has been in front, without a break, and untouched
-     * for [HOME_IDLE_MS]; leaving it for an app, the shade or the lock screen
-     * starts the count over.
-     */
+        val pill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(px(10), px(8), px(8), px(8))
+            elevation = 6f * dp
+            background = GradientDrawable().apply {
+                setColor(0xE61C2222.toInt())
+                cornerRadius = 28f * dp
+                setStroke(px(1).coerceAtLeast(1), 0x33FFFFFF)
+            }
+            alpha = 0f
+        }
+
+        val applyClick = View.OnClickListener {
+            hideHomePill()
+            refreshPalette(fromHome = true)
+        }
+
+        val thumb = cachedPreview ?: Wallpapers.loadPreviewBitmap(this, 256)
+        if (thumb != null) {
+            pill.addView(ImageView(this).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                setImageBitmap(thumb)
+                background = GradientDrawable().apply { cornerRadius = 14f * dp }
+                clipToOutline = true
+                setOnClickListener(applyClick)
+                layoutParams = LinearLayout.LayoutParams(px(28), px(28)).apply { marginEnd = px(10) }
+            })
+        }
+
+        pill.addView(TextView(this).apply {
+            text = "Match colours"
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            setPadding(0, px(2), px(6), px(2))
+            setOnClickListener(applyClick)
+        })
+
+        pill.addView(TextView(this).apply {
+            text = "✕"
+            textSize = 14f
+            setTextColor(0xFFB0B8B5.toInt())
+            setPadding(px(10), px(4), px(10), px(4))
+            setOnClickListener { onNotificationDismissed() }
+        })
+
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            y = px(96)
+        }
+
+        runCatching {
+            getSystemService(WindowManager::class.java).addView(pill, lp)
+            homePill = pill
+            pill.animate().alpha(1f).setDuration(180L).start()
+            main.postDelayed(pillAutoHideRunnable, PILL_AUTO_HIDE_MS)
+            main.postDelayed(pillWatchRunnable, PILL_WATCH_MS)
+        }.onFailure { Log.w(TAG, "Home pill not shown", it) }
+    }
+
+    private fun hideHomePill() {
+        main.removeCallbacks(pillShowRunnable)
+        main.removeCallbacks(pillAutoHideRunnable)
+        main.removeCallbacks(pillWatchRunnable)
+        homePill?.let { v ->
+            v.animate().cancel()
+            runCatching { getSystemService(WindowManager::class.java).removeView(v) }
+        }
+        homePill = null
+    }
+
     private fun armIdleHome() {
         main.removeCallbacks(idleHome)
-        if (homeWatchAllowed()) main.postDelayed(idleHome, HOME_POLL_MS)
+        if (Prefs.triggerMode(this) == Prefs.TRIGGER_HOME_AUTO &&
+            autoRunAllowed() && !attemptedThisUnlock && !userTouchedHome
+        ) {
+            main.postDelayed(idleHome, HOME_IDLE_MS)
+        }
     }
 
     private fun runIfHomeIdle() {
-        if (!homeWatchAllowed()) return
-        val now = SystemClock.elapsedRealtime()
-        if (!isHomeReady()) {
-            homeSinceMs = 0L
-        } else {
-            if (homeSinceMs == 0L) homeSinceMs = now
-            if (now - homeSinceMs >= HOME_IDLE_MS && now - lastHomeActivityMs >= HOME_IDLE_MS) {
-                attemptedThisUnlock = true
-                Log.i(TAG, "Home screen idle for ${now - maxOf(homeSinceMs, lastHomeActivityMs)} ms: updating the colours")
-                refreshPalette(fromHome = true)
-                return
-            }
-        }
-        main.postDelayed(idleHome, HOME_POLL_MS)
+        if (Prefs.triggerMode(this) != Prefs.TRIGGER_HOME_AUTO) return
+        if (!autoRunAllowed() || attemptedThisUnlock || userTouchedHome || !isHomeDesktopReady()) return
+        attemptedThisUnlock = true
+        Log.i(TAG, "Home desktop idle: updating the colours")
+        refreshPalette(fromHome = true)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -516,24 +661,34 @@ class PaletteService : AccessibilityService() {
             }
             return
         }
-        if (pkg != launcher) return
+        if (pkg != launcher) {
+            if (homePill != null) hideHomePill()
+            return
+        }
         val mode = Prefs.triggerMode(this)
         if (mode == Prefs.TRIGGER_NOTIFICATION) return
 
         // Deliberately ignore TYPE_WINDOW_CONTENT_CHANGED so clocks/widgets/badges
-        // never keep resetting the idle countdown.
+        // never reset idle timing or trigger spurious checks.
         when (e.eventType) {
-            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED,
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                lastLauncherClass = e.className?.toString()
+                if (mode == Prefs.TRIGGER_HOME_PILL) {
+                    if (!pillShownThisUnlock && pillAllowed()) {
+                        main.removeCallbacks(pillShowRunnable)
+                        main.postDelayed(pillShowRunnable, PILL_SHOW_DELAY_MS)
+                    }
+                } else if (mode == Prefs.TRIGGER_HOME_AUTO && !attemptedThisUnlock && !userTouchedHome) {
+                    armIdleHome()
+                }
+            }
+
             AccessibilityEvent.TYPE_VIEW_CLICKED,
             AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
-                // A tap, scroll or screen change (drawer, folder, recents) restarts the count.
-                lastHomeActivityMs = SystemClock.elapsedRealtime()
-                if (mode == Prefs.TRIGGER_HOME_AUTO) {
-                    armIdleHome()
-                } else if (e.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-                    if (e.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) userTouchedHome = true
-                    main.removeCallbacks(unlockCheck)
-                }
+                userTouchedHome = true
+                main.removeCallbacks(idleHome)
+                main.removeCallbacks(pillShowRunnable)
+                hideHomePill()
             }
         }
     }
@@ -552,8 +707,8 @@ class PaletteService : AccessibilityService() {
         retriedOnInRun = false
 
         cancelPendingNotification()
+        hideHomePill()
         main.removeCallbacks(timeout)
-        main.removeCallbacks(unlockCheck)
         main.removeCallbacks(idleHome)
         main.removeCallbacks(hideRunnable)
         leaveRunnable?.let { main.removeCallbacks(it) }
@@ -929,7 +1084,6 @@ class PaletteService : AccessibilityService() {
         running = false
         val finishedRunId = ++runId
         main.removeCallbacks(timeout)
-        main.removeCallbacks(unlockCheck)
         main.removeCallbacks(idleHome)
         leaveRunnable?.let { main.removeCallbacks(it) }
         leaveRunnable = null
@@ -941,14 +1095,19 @@ class PaletteService : AccessibilityService() {
                 cancelPendingNotification()
             }
             Outcome.CANCELLED_BY_USER -> {
-                // Usually a tap meant for the (frozen) home screen: try again at the
-                // next unlock, but give up after as many tries as for failures.
-                val tries = Prefs.paletteRetries(this) + 1
-                if (tries >= MAX_AUTO_RETRIES) {
+                if (Prefs.triggerMode(this) == Prefs.TRIGGER_HOME_AUTO) {
+                    // Usually a tap meant for the (frozen) home screen: try again at the
+                    // next unlock, but give up after as many tries as for failures.
+                    val tries = Prefs.paletteRetries(this) + 1
+                    if (tries >= MAX_AUTO_RETRIES) {
+                        Prefs.setPalettePending(this, false)
+                        cancelPendingNotification()
+                    } else {
+                        Prefs.setPaletteRetries(this, tries)
+                    }
+                } else {
                     Prefs.setPalettePending(this, false)
                     cancelPendingNotification()
-                } else {
-                    Prefs.setPaletteRetries(this, tries)
                 }
             }
             Outcome.SCREEN_OFF -> {
@@ -1205,10 +1364,11 @@ class PaletteService : AccessibilityService() {
             Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS or Intent.FLAG_ACTIVITY_NO_ANIMATION
         const val SCREENSHOT_MAX_MS = 400L
         const val FADE_MS = 250L
-        const val UNLOCK_CHECK_MS = 500L
-        /** How long the home screen must stay in front, untouched, before the colours update. */
-        const val HOME_IDLE_MS = 3_000L
-        const val HOME_POLL_MS = 500L
+        /** How long the home desktop must stay untouched before the optional auto mode runs. */
+        const val HOME_IDLE_MS = 5_000L
+        const val PILL_SHOW_DELAY_MS = 600L
+        const val PILL_AUTO_HIDE_MS = 6_000L
+        const val PILL_WATCH_MS = 400L
         const val COLORS_WAIT_MAX_MS = 5_000L
         const val OFF_APPLY_MAX_MS = 5_000L
         const val OFF_SETTLE_MS = 250L
@@ -1219,8 +1379,13 @@ class PaletteService : AccessibilityService() {
         const val MAX_AUTO_RETRIES = 2
         const val NOTIF_CHANNEL = "palette_pending"
         const val NOTIF_ID = 1001
+        const val NOTIF_DISMISS_REQ = 1002
         const val DRESSROOM = "com.samsung.android.app.dressroom"
         const val MAIN_ACTIVITY = "$DRESSROOM.presentation.settings.WallpaperSettingActivity"
+        private val NON_DESKTOP_CLASSES = listOf(
+            "dialog", "popup", "settings", "search", "finder",
+            "recents", "overview", "folder", "allapps"
+        )
         var instance: PaletteService? = null
             private set
     }

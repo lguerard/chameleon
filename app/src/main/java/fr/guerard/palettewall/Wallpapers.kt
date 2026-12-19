@@ -21,10 +21,14 @@ const val TAG = "Chameleon"
 
 object Prefs {
     const val TRIGGER_HOME_AUTO = 0
+    @Deprecated("Migrated to TRIGGER_HOME_PILL")
     const val TRIGGER_UNLOCK_ONLY = 1
     const val TRIGGER_NOTIFICATION = 2
+    const val TRIGGER_HOME_PILL = 3
 
     private const val FILE = "settings"
+    private const val KEY_PREFS_VERSION = "prefs_version"
+    private const val PREFS_VERSION = 2
     private const val KEY_INTERVAL_MIN = "interval_min"
     private const val KEY_LAST_CHANGE = "last_change"
     private const val KEY_LAST_ID = "last_id"
@@ -46,6 +50,18 @@ object Prefs {
 
     private fun p(c: Context) = c.getSharedPreferences(FILE, Context.MODE_PRIVATE)
 
+    fun migrateIfNeeded(c: Context) {
+        val prefs = p(c)
+        if (prefs.getInt(KEY_PREFS_VERSION, 1) >= PREFS_VERSION) return
+        val cur = prefs.getInt(KEY_TRIGGER_MODE, TRIGGER_HOME_AUTO)
+        val editor = prefs.edit().putInt(KEY_PREFS_VERSION, PREFS_VERSION)
+        @Suppress("DEPRECATION")
+        if (cur == TRIGGER_HOME_AUTO || cur == TRIGGER_UNLOCK_ONLY) {
+            editor.putInt(KEY_TRIGGER_MODE, TRIGGER_HOME_PILL)
+        }
+        editor.apply()
+    }
+
     fun intervalMinutes(c: Context) = p(c).getInt(KEY_INTERVAL_MIN, 120).coerceAtLeast(1)
     fun setIntervalMinutes(c: Context, v: Int) = p(c).edit().putInt(KEY_INTERVAL_MIN, v.coerceAtLeast(1)).apply()
 
@@ -61,8 +77,18 @@ object Prefs {
     fun hideFlash(c: Context) = p(c).getBoolean(KEY_HIDE_FLASH, true)
     fun setHideFlash(c: Context, v: Boolean) = p(c).edit().putBoolean(KEY_HIDE_FLASH, v).apply()
 
-    fun triggerMode(c: Context) = p(c).getInt(KEY_TRIGGER_MODE, TRIGGER_HOME_AUTO).coerceIn(0, 2)
-    fun setTriggerMode(c: Context, v: Int) = p(c).edit().putInt(KEY_TRIGGER_MODE, v.coerceIn(0, 2)).apply()
+    fun triggerMode(c: Context): Int = when (val v = p(c).getInt(KEY_TRIGGER_MODE, TRIGGER_HOME_PILL)) {
+        TRIGGER_HOME_AUTO, TRIGGER_NOTIFICATION, TRIGGER_HOME_PILL -> v
+        else -> TRIGGER_HOME_PILL
+    }
+
+    fun setTriggerMode(c: Context, v: Int) {
+        val valid = when (v) {
+            TRIGGER_HOME_AUTO, TRIGGER_NOTIFICATION, TRIGGER_HOME_PILL -> v
+            else -> TRIGGER_HOME_PILL
+        }
+        p(c).edit().putInt(KEY_TRIGGER_MODE, valid).apply()
+    }
 
     fun albumFilter(c: Context): String? =
         p(c).getString(KEY_ALBUM_FILTER, null)?.takeIf { it.isNotBlank() }

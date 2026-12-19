@@ -2,5 +2,5 @@
 <resources>
     <string name="app_name">Chameleon</string>
     <string name="service_label">Chameleon</string>
-    <string name="service_description">Rotates your chosen photos while the screen is off. Depending on your chosen mode, it updates One UI\'s colour palette automatically on the home screen (or via a silent notification / Quick Settings tile) behind a cover image. It only taps inside Samsung\'s Wallpaper and style app, and only watches the home screen to avoid interrupting you.</string>
+    <string name="service_description">Rotates your chosen photos silently while the screen is off. By default it shows a small non-blocking pill on the home screen and a silent notification (plus a Quick Settings tile) so One UI\'s colour palette only updates when you tap—or optionally when the home desktop sits idle. It only taps inside Samsung\'s Wallpaper and style app, and only watches the home screen to avoid interrupting you.</string>
 </resources>

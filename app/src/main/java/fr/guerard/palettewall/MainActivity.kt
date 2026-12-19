@@ -74,6 +74,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Prefs.migrateIfNeeded(this)
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(px(16), px(16), px(16), px(24))
@@ -109,7 +110,7 @@ class MainActivity : Activity() {
         val options = section(col, "Behaviour")
         options.addView(switchRow(
             "Change automatically",
-            "Picture while screen is off, colours on the home screen",
+            "Picture changes silently while screen is off",
             Prefs.enabled(this)
         ) {
             Prefs.setEnabled(this, it)
@@ -318,7 +319,8 @@ class MainActivity : Activity() {
         ) { if (!batteryOk) requestUnrestrictedBattery() })
 
         if (Build.VERSION.SDK_INT >= 33 &&
-            Prefs.triggerMode(this) == Prefs.TRIGGER_NOTIFICATION &&
+            (Prefs.triggerMode(this) == Prefs.TRIGGER_NOTIFICATION ||
+                Prefs.triggerMode(this) == Prefs.TRIGGER_HOME_PILL) &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
             setup.addView(statusRow(
@@ -432,9 +434,9 @@ class MainActivity : Activity() {
     // --- pickers ------------------------------------------------------------
 
     private fun triggerLabel(mode: Int) = when (mode) {
-        Prefs.TRIGGER_UNLOCK_ONLY -> "Unlock on home only"
-        Prefs.TRIGGER_NOTIFICATION -> "Silent notification"
-        else -> "Home screen, after 3 s idle"
+        Prefs.TRIGGER_NOTIFICATION -> "Silent notification & tile only"
+        Prefs.TRIGGER_HOME_AUTO -> "Automatic when home is idle (5 s)"
+        else -> "Home pill & notification (recommended)"
     }
 
     private fun sourceLabel(): String = Prefs.albumFilter(this) ?: "All Gallery favourites"
@@ -447,17 +449,23 @@ class MainActivity : Activity() {
     }
 
     private fun showTriggerPicker() {
-        val labels = arrayOf(
-            "Home screen, after 3 s idle",
-            "Unlock on home only",
-            "Silent notification"
+        val modes = intArrayOf(
+            Prefs.TRIGGER_HOME_PILL,
+            Prefs.TRIGGER_NOTIFICATION,
+            Prefs.TRIGGER_HOME_AUTO
         )
-        val current = Prefs.triggerMode(this)
+        val labels = arrayOf(
+            "Home pill & notification (recommended)",
+            "Silent notification & tile only",
+            "Automatic when home is idle (5 s)"
+        )
+        val checked = modes.indexOf(Prefs.triggerMode(this)).let { if (it >= 0) it else 0 }
         AlertDialog.Builder(this)
             .setTitle("When to update colours")
-            .setSingleChoiceItems(labels, current) { dialog, which ->
-                Prefs.setTriggerMode(this, which)
-                if (which == Prefs.TRIGGER_NOTIFICATION &&
+            .setSingleChoiceItems(labels, checked) { dialog, which ->
+                val selected = modes[which]
+                Prefs.setTriggerMode(this, selected)
+                if ((selected == Prefs.TRIGGER_NOTIFICATION || selected == Prefs.TRIGGER_HOME_PILL) &&
                     Build.VERSION.SDK_INT >= 33 &&
                     checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
                 ) {
