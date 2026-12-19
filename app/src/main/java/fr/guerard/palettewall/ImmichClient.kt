@@ -1,7 +1,9 @@
 package fr.guerard.palettewall
 
+import android.Manifest
 import android.content.ContentUris
 import android.content.Context
+import android.content.pm.PackageManager
 import android.provider.MediaStore
 import android.util.Base64
 import android.util.Log
@@ -300,8 +302,15 @@ object ImmichClient {
         val contentUri = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
         val buf = ByteArray(8 * 1024)
 
+        // The untouched file, GPS included, as Immich hashed it; plain reads have the
+        // location blanked out unless the app holds ACCESS_MEDIA_LOCATION.
+        val original = c.checkSelfPermission(Manifest.permission.ACCESS_MEDIA_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!original) Log.w(TAG, "Sync without photo location access: geotagged photos won't match")
+
         for (id in localIds) {
-            val uri = ContentUris.withAppendedId(contentUri, id)
+            val plain = ContentUris.withAppendedId(contentUri, id)
+            val uri = if (original) runCatching { MediaStore.setRequireOriginal(plain) }.getOrDefault(plain) else plain
             val digest = runCatching {
                 val md = MessageDigest.getInstance("SHA-1")
                 c.contentResolver.openInputStream(uri)?.use { stream ->

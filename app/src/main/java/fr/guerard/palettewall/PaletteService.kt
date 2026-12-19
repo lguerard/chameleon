@@ -93,6 +93,9 @@ class PaletteService : AccessibilityService() {
     private var userTouchedHome = false
     private var pillShownThisUnlock = false
     private var lastLauncherClass: String? = null
+    /** When the pill started waiting for the home desktop (0: not waiting). */
+    private var pillWaitStartMs = 0L
+    private var lastPillBlocker: String? = null
 
     /** The home screen app; watched to show the pill or detect an idle desktop. */
     private val launcher by lazy {
@@ -168,6 +171,7 @@ class PaletteService : AccessibilityService() {
                     attemptedThisUnlock = false
                     userTouchedHome = false
                     pillShownThisUnlock = false
+                    pillWaitStartMs = 0L
                     main.removeCallbacks(idleHome)
                     main.removeCallbacks(pillShowRunnable)
                     hideHomePill()
@@ -283,6 +287,11 @@ class PaletteService : AccessibilityService() {
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
+            Log.w(TAG, "Colour notification not shown: notification permission missing")
+            return
+        }
+        if (!getSystemService(NotificationManager::class.java).areNotificationsEnabled()) {
+            Log.w(TAG, "Colour notification not shown: notifications are off for Chameleon")
             return
         }
         val intent = Intent(this, ApplyPaletteActivity::class.java)
@@ -506,15 +515,20 @@ class PaletteService : AccessibilityService() {
             Prefs.triggerMode(this) == Prefs.TRIGGER_HOME_AUTO &&
             !isBusyContext()
 
-    private fun isHomeDesktopReady(): Boolean {
-        if (!isScreenOn() || isLocked()) return false
-        val home = launcher ?: return false
-        val active = rootInActiveWindow ?: return false
-        if (active.packageName?.toString() != home) return false
-        if (active.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.isEditable == true) return false
+    private fun isHomeDesktopReady() = homeDesktopBlocker() == null
+
+    /** Why the unlocked home desktop isn't what's showing right now, or null if it is. */
+    private fun homeDesktopBlocker(): String? {
+        if (!isScreenOn()) return "screen off"
+        if (isLocked()) return "locked"
+        val home = launcher ?: return "no home app"
+        val active = rootInActiveWindow ?: return "no active window"
+        val front = active.packageName?.toString()
+        if (front != home) return "in front: $front"
+        if (active.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.isEditable == true) return "text field focused"
         val cls = lastLauncherClass
         if (cls != null && NON_DESKTOP_CLASSES.any { cls.contains(it, ignoreCase = true) }) {
-            return false
+            return "launcher screen $cls"
         }
         val screenW = resources.displayMetrics.widthPixels
         val screenH = resources.displayMetrics.heightPixels
@@ -522,26 +536,52 @@ class PaletteService : AccessibilityService() {
         var appWindows = 0
         for (w in windows) {
             when (w.type) {
-                AccessibilityWindowInfo.TYPE_INPUT_METHOD,
-                AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER -> return false
+                AccessibilityWindowInfo.TYPE_INPUT_METHOD -> return "keyboard"
+                AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER -> return "split screen"
 
                 AccessibilityWindowInfo.TYPE_APPLICATION -> {
                     if (w.root?.packageName?.toString() != packageName) appWindows++
                 }
 
                 AccessibilityWindowInfo.TYPE_SYSTEM -> {
-                    if (w.isFocused || w.isActive) return false
+                    val sysPkg = w.root?.packageName
+                    if (w.isFocused || w.isActive) return "system window active ($sysPkg)"
                     w.getBoundsInScreen(rect)
-                    if (rect.height() > screenH / 3 && rect.width() > screenW / 3) return false
+                    if (rect.height() > screenH / 3 && rect.width() > screenW / 3) {
+                        return "large system window ($sysPkg ${rect.width()}x${rect.height()})"
+                    }
                 }
             }
         }
-        return appWindows <= 1
+        if (appWindows > 1) return "$appWindows app windows"
+        return null
     }
 
     private fun maybeShowHomePill() {
-        if (homePill != null || pillShownThisUnlock || !pillAllowed() || !isHomeDesktopReady()) return
+        if (homePill != null || pillShownThisUnlock || !pillAllowed()) return
+        // Right after unlocking the lock screen may still be fading or a panel
+        // closing: keep checking for a few seconds instead of giving up at once.
+        val blocker = homeDesktopBlocker()
+        if (blocker != null) {
+            val now = SystemClock.elapsedRealtime()
+            if (pillWaitStartMs == 0L) pillWaitStartMs = now
+            if (blocker != lastPillBlocker) {
+                lastPillBlocker = blocker
+                Log.i(TAG, "Pill waiting: $blocker")
+            }
+            if (now - pillWaitStartMs < PILL_READY_MAX_MS) {
+                main.postDelayed(pillShowRunnable, PILL_RETRY_MS)
+            } else {
+                Log.i(TAG, "Pill not shown: $blocker")
+                pillWaitStartMs = 0L
+                lastPillBlocker = null
+            }
+            return
+        }
+        pillWaitStartMs = 0L
+        lastPillBlocker = null
         pillShownThisUnlock = true
+        Log.i(TAG, "Showing the Match colours pill")
         val dp = resources.displayMetrics.density
         fun px(v: Int) = (v * dp).toInt()
 
@@ -675,6 +715,7 @@ class PaletteService : AccessibilityService() {
                 lastLauncherClass = e.className?.toString()
                 if (mode == Prefs.TRIGGER_HOME_PILL) {
                     if (!pillShownThisUnlock && pillAllowed()) {
+                        pillWaitStartMs = 0L
                         main.removeCallbacks(pillShowRunnable)
                         main.postDelayed(pillShowRunnable, PILL_SHOW_DELAY_MS)
                     }
@@ -1367,6 +1408,8 @@ class PaletteService : AccessibilityService() {
         /** How long the home desktop must stay untouched before the optional auto mode runs. */
         const val HOME_IDLE_MS = 5_000L
         const val PILL_SHOW_DELAY_MS = 600L
+        const val PILL_RETRY_MS = 400L
+        const val PILL_READY_MAX_MS = 5_000L
         const val PILL_AUTO_HIDE_MS = 6_000L
         const val PILL_WATCH_MS = 400L
         const val COLORS_WAIT_MAX_MS = 5_000L

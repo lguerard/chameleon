@@ -267,6 +267,8 @@ class MainActivity : Activity() {
         super.onRequestPermissionsResult(code, perms, results)
         PaletteService.instance?.onSettingsChanged()
         refresh()
+        // Carry on with the sync that asked for photo location access (granted or not).
+        if (code == REQ_SYNC_LOCATION) startImmichSync(askLocation = false)
     }
 
     private fun commitInterval(normalize: Boolean) {
@@ -660,7 +662,7 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    private fun startImmichSync() {
+    private fun startImmichSync(askLocation: Boolean = true) {
         if (syncingImmich) return
         if (!Prefs.immichConfigured(this)) {
             showImmichDialog()
@@ -668,6 +670,14 @@ class MainActivity : Activity() {
         }
         if (checkSelfPermission(mediaPermission) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(mediaPermission), 1)
+            return
+        }
+        // Photo location access lets the sync hash the untouched files; without it
+        // every geotagged photo looks "not on server".
+        if (askLocation &&
+            checkSelfPermission(Manifest.permission.ACCESS_MEDIA_LOCATION) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.ACCESS_MEDIA_LOCATION), REQ_SYNC_LOCATION)
             return
         }
         syncingImmich = true
@@ -828,4 +838,8 @@ class MainActivity : Activity() {
     }
 
     private fun toast(msg: String) = Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+
+    companion object {
+        private const val REQ_SYNC_LOCATION = 3
+    }
 }

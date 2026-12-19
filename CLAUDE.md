@@ -43,7 +43,8 @@ makes One UI's colour palette follow each picture.
   - `TRIGGER_HOME_PILL` (default): never hijacks the screen. Shows a discreet
     non-blocking floating *Match colours* pill (`TYPE_ACCESSIBILITY_OVERLAY`,
     `FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCH_MODAL`) on the unlocked home desktop
-    (600 ms delay, auto-hides after 6 s, dismissed on tap outside / scroll /
+    (600 ms delay, then re-checks the desktop every 400 ms for up to 5 s, logging
+    `Pill waiting: <reason>`; auto-hides after 6 s, dismissed on tap outside / scroll /
     app switch / `✕`, and hidden before `takeScreenshot`) alongside a silent
     low-importance notification (`PaletteService.NOTIF_ID`) with wallpaper
     thumbnail, *Skip* action, and swipe-to-dismiss
@@ -96,7 +97,9 @@ makes One UI's colour palette follow each picture.
   `GET /api/assets/{id}/thumbnail?size=preview&edited=true` (original fallback,
   LRU 5-file cache in `cacheDir/immich_cache/`), and syncs local
   `IS_FAVORITE = 1` photos to Immich by SHA-1 checksum via
-  `PUT /api/assets`. Unified string keys (`<mediaStoreId>` or `immich:<uuid>`)
+  `PUT /api/assets`, hashing `MediaStore.setRequireOriginal` streams (needs
+  `ACCESS_MEDIA_LOCATION`, asked on first sync: otherwise Android blanks GPS
+  EXIF and geotagged photos never match). Unified string keys (`<mediaStoreId>` or `immich:<uuid>`)
   keep existing numeric prefs backwards-compatible. Required API key scopes:
   `asset.read`, `asset.view`, and `asset.update` (for sync).
 
